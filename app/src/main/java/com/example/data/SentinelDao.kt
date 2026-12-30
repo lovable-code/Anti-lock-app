@@ -25,11 +25,13 @@ interface SentinelDao {
     @Query("DELETE FROM devices WHERE id = :id")
     suspend fun deleteDeviceById(id: String)
 
-    @Query("""
-        UPDATE devices SET 
-            latitude = :lat, 
-            longitude = :lng, 
-            batteryPercentage = :battery, 
+    @Query(
+        """
+        UPDATE devices SET
+            latitude = :lat,
+            longitude = :lng,
+            locationAccuracyMeters = :accuracyMeters,
+            batteryPercentage = :battery,
             isCharging = :isCharging,
             networkStatus = :network,
             storageTotalGb = :storageTotal,
@@ -37,13 +39,17 @@ interface SentinelDao {
             ramTotalGb = :ramTotal,
             ramUsedGb = :ramUsed,
             healthScore = :healthScore,
-            lastActiveTime = :lastActiveTime
+            lastActiveTime = :lastActiveTime,
+            telemetryTimestamp = :telemetryTimestamp,
+            provisioningLevel = :provisioningLevel
         WHERE id = :id
-    """)
+        """
+    )
     suspend fun updateDeviceStatsAndLocation(
         id: String,
-        lat: Double,
-        lng: Double,
+        lat: Double?,
+        lng: Double?,
+        accuracyMeters: Float,
         battery: Int,
         isCharging: Boolean,
         network: String,
@@ -52,7 +58,9 @@ interface SentinelDao {
         ramTotal: Double,
         ramUsed: Double,
         healthScore: Int,
-        lastActiveTime: Long
+        lastActiveTime: Long,
+        telemetryTimestamp: Long,
+        provisioningLevel: String
     )
 
     // Audit Logs
@@ -81,19 +89,27 @@ interface SentinelDao {
     @Query("UPDATE commands SET status = :status WHERE commandId = :commandId")
     suspend fun updateCommandStatus(commandId: String, status: String)
 
-    @Query("SELECT * FROM commands WHERE status = 'Pending' ORDER BY timestamp ASC")
+    @Query(
+        """
+        UPDATE commands SET
+            status = :status,
+            executedAt = :executedAt,
+            errorMessage = :errorMessage
+        WHERE commandId = :commandId
+        """
+    )
+    suspend fun updateCommandLifecycle(
+        commandId: String,
+        status: String,
+        executedAt: Long,
+        errorMessage: String
+    )
+
+    @Query("SELECT * FROM commands WHERE status IN ('CREATED', 'AUTHORIZED', 'DELIVERED') ORDER BY timestamp ASC")
     suspend fun getPendingCommands(): List<CommandEntity>
 
-    @Query("SELECT * FROM commands WHERE status = 'Pending' AND targetDeviceId = :deviceId ORDER BY timestamp ASC")
+    @Query(
+        "SELECT * FROM commands WHERE status IN ('CREATED', 'AUTHORIZED', 'DELIVERED') AND targetDeviceId = :deviceId ORDER BY timestamp ASC"
+    )
     suspend fun getPendingCommandsForDevice(deviceId: String): List<CommandEntity>
-
-    // Master PIN
-    @Query("SELECT * FROM master_pin LIMIT 1")
-    suspend fun getMasterPin(): MasterPinEntity?
-
-    @Query("SELECT * FROM master_pin LIMIT 1")
-    fun getMasterPinFlow(): Flow<MasterPinEntity?>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertMasterPin(masterPin: MasterPinEntity)
 }

@@ -1,8 +1,201 @@
 rules_version = '2';
+
+// SentinelX Firestore Security Rules — Dual Mode:
+//   Mode A (Enterprise / Cloud Functions v2, Blaze):
+//     - Server-assigned Firebase Custom Claims (`role` in ['SUPER_ADMIN', 'ADMIN', 'SUPPORT', 'VIEWER', 'DEVICE']).
+//     - Strictly zero-trust: commands, device enrollment, revocation, and audit logs are backend Admin SDK only.
+//   Mode B (Free Spark Plan — Direct Firestore, No Billing Card / No Cloud Functions):
+//     - Standard Firebase Auth email/password accounts with NO `role` custom claim (`isSparkOwner(ownerId)`).
+//     - Strictly isolated to `/users/{request.auth.uid}/...` — zero cross-user access, zero anonymous access.
+//     - Validates command allowlist, payload bounds, and blocks forbidden plaintext secret fields everywhere.
+//     - NOTE: Custom-claim accounts (including `role == 'DEVICE'`) can NEVER use Spark direct-owner rules.
+
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasRoleClaim() {
+      return isSignedIn() && request.auth.token.keys().hasAny(['role']);
+    }
+
+    function role() {
+      return hasRoleClaim() ? request.auth.token.role : '';
+    }
+
+    function isSuperAdmin() {
+      return role() == 'SUPER_ADMIN';
+    }
+
+    function isAdminConsoleRole() {
+      return role() in ['SUPER_ADMIN', 'ADMIN', 'SUPPORT', 'VIEWER'];
+    }
+
+    function isAdminWriter() {
+      return role() in ['SUPER_ADMIN', 'ADMIN'];
+    }
+
+    function isOwnerAdmin(ownerId) {
+      return isAdminConsoleRole() && (request.auth.uid == ownerId || isSuperAdmin());
+    }
+
+    function isThisDevice(ownerId, deviceId) {
+      return role() == 'DEVICE'
+        && request.auth.token.ownerId == ownerId
+        && request.auth.token.deviceId == deviceId;
+    }
+
+    // Free Spark Plan direct-owner isolation:
+    // ONLY standard signed-in accounts without any custom `role` claim may operate on their own uid silo.
+    function isSparkOwner(ownerId) {
+      return isSignedIn()
+        && request.auth.uid == ownerId
+        && !hasRoleClaim();
+    }
+
+    function isValidDeviceTelemetryUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'batteryPercentage',
+        'isCharging',
+        'networkStatus',
+        'storageTotalGb',
+        'storageUsedGb',
+        'ramTotalGb',
+        'ramUsedGb',
+        'isOnline',
+        'lastActiveTime',
+        'telemetryTimestamp',
+        'latitude',
+        'longitude',
+        'locationAccuracyMeters',
+        'androidVersion',
+        'securityPatch',
+        'provisioningLevel',
+        'fcmToken'
+      ]);
+    }
+
+    // Forbidden secret fields check for defense-in-depth
+    function containsNoForbiddenSecrets(data) {
+      return !data.keys().hasAny(['smsSecret', 'pin', 'password', 'privateKey', 'recoveryToken']);
+    }
+
+    function isValidSparkCommandCreate(ownerId, deviceId) {
+      let data = request.resource.data;
+      return data.ownerId == ownerId
+        && data.deviceId == deviceId
+        && data.commandType in [
+          'LOCK_DEVICE', 'UNLOCK_DEVICE', 'LOST_MODE', 'EXIT_LOST_MODE',
+          'RING_DEVICE', 'STOP_RING', 'SYNC_DEVICE', 'UPDATE_POLICY', 'WIPE_DEVICE'
+        ]
+        && data.status == 'PENDING'
+        && data.payloadJson is string
+        && data.payloadJson.size() <= 4096
+        && data.issuedAt is int
+        && data.expiresAt is int
+        && containsNoForbiddenSecrets(data);
+    }
+
+    function isValidSparkPairingDoc(ownerId) {
+      let data = request.resource.data;
+      return data.ownerId == ownerId
+        && data.code is string
+        && data.code.size() >= 6
+        && data.code.size() <= 32
+        && data.used is bool
+        && containsNoForbiddenSecrets(data);
+    }
+
+    // User profile / role metadata (server writes roles; owner reads own profile)
+    match /users/{ownerId} {
+      allow read: if isSignedIn() && (request.auth.uid == ownerId || isSuperAdmin());
+      allow write: if false; // Roles and profile flags managed exclusively by Cloud Functions
+    }
+
+    // Device inventory document: /users/{ownerId}/devices/{deviceId}
+    match /users/{ownerId}/devices/{deviceId} {
+      allow read: if isOwnerAdmin(ownerId) || isThisDevice(ownerId, deviceId) || isSparkOwner(ownerId);
+
+      // Enterprise mode: creation/deletion strictly backend-managed.
+      // Spark free mode: owner manages own devices inside /users/{uid}/devices with zero forbidden secrets.
+      allow create: if isSparkOwner(ownerId)
+                    && request.resource.data.ownerId == ownerId
+                    && request.resource.data.id == deviceId
+                    && containsNoForbiddenSecrets(request.resource.data);
+
+      allow delete: if isSparkOwner(ownerId);
+
+      allow update: if (isThisDevice(ownerId, deviceId)
+                        && isValidDeviceTelemetryUpdate()
+                        && containsNoForbiddenSecrets(request.resource.data))
+                    || (isAdminWriter()
+                        && request.auth.uid == ownerId
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                           .hasOnly(['name', 'notes', 'customLostMessage', 'customLostContact'])
+                        && containsNoForbiddenSecrets(request.resource.data))
+                    || (isSparkOwner(ownerId)
+                        && request.resource.data.ownerId == ownerId
+                        && containsNoForbiddenSecrets(request.resource.data));
+    }
+
+    // Commands: /users/{ownerId}/devices/{deviceId}/commands/{commandId}
+    match /users/{ownerId}/devices/{deviceId}/commands/{commandId} {
+      allow read: if isOwnerAdmin(ownerId) || isThisDevice(ownerId, deviceId) || isSparkOwner(ownerId);
+
+      // Enterprise mode: ONLY Cloud Functions (Admin SDK) can create/sign/delete commands.
+      // Spark free mode: owner can queue validated commands strictly inside their own uid silo.
+      allow create: if isSparkOwner(ownerId) && isValidSparkCommandCreate(ownerId, deviceId);
+      allow delete: if isSparkOwner(ownerId);
+
+      // Managed device (Enterprise) OR Spark owner may update ONLY execution lifecycle acknowledgement fields.
+      allow update: if (isThisDevice(ownerId, deviceId) || isSparkOwner(ownerId))
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['status', 'executedAt', 'errorMessage'])
+                    && request.resource.data.status in [
+                      'PENDING', 'DELIVERED', 'RECEIVED', 'VERIFYING', 'EXECUTING',
+                      'SUCCEEDED', 'FAILED', 'EXPIRED', 'REJECTED'
+                    ];
+    }
+
+    // Spark pairing codes: /users/{ownerId}/pairing/{code}
+    match /users/{ownerId}/pairing/{code} {
+      allow read: if isSparkOwner(ownerId);
+      allow create: if isSparkOwner(ownerId) && isValidSparkPairingDoc(ownerId);
+      allow update: if isSparkOwner(ownerId)
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['used', 'redeemedAt', 'deviceId'])
+                    && request.resource.data.used is bool;
+      allow delete: if isSparkOwner(ownerId);
+    }
+
+    // Immutable audit logs (per-device): server-written ONLY, no client tamper/delete.
+    match /users/{ownerId}/devices/{deviceId}/auditLogs/{logId} {
+      allow read: if isOwnerAdmin(ownerId) || isThisDevice(ownerId, deviceId) || isSparkOwner(ownerId);
+      allow create, update, delete: if false;
+    }
+
+    // Immutable audit logs (tenant-wide): admin read ONLY, server-written ONLY.
+    match /users/{ownerId}/auditLogs/{logId} {
+      allow read: if isOwnerAdmin(ownerId) || isSparkOwner(ownerId);
+      allow create, update, delete: if false;
+    }
+
+    // Enrollment tokens (Enterprise hashed tokens): server-only — zero direct client access.
+    match /enrollmentTokens/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // Global config (e.g., server command verification public key metadata — read-only for signed-in users)
+    match /systemConfig/{docId} {
+      allow read: if isSignedIn() && docId == 'publicKeys';
+      allow write: if false;
+    }
+
+    // Default deny everything else
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }

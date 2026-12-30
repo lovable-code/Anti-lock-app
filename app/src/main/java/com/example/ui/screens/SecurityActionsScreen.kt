@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -9,11 +10,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.*
@@ -26,8 +30,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.DeviceEntity
 import com.example.ui.SentinelViewModel
 import com.example.ui.theme.AlertOrange
@@ -44,6 +52,7 @@ fun SecurityActionsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var isAdminActive by remember { mutableStateOf(viewModel.isDeviceAdminActive()) }
     var hasOverlayPermission by remember {
         mutableStateOf(
@@ -51,6 +60,19 @@ fun SecurityActionsScreen(
                 Settings.canDrawOverlays(context)
             } else true
         )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isAdminActive = viewModel.isDeviceAdminActive()
+                hasOverlayPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                    Settings.canDrawOverlays(context)
+                } else true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Filter selection for enrolled devices: 0 = All, 1 = Online, 2 = Offline
@@ -118,7 +140,8 @@ fun SecurityActionsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -227,12 +250,12 @@ fun SecurityActionsScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(44.dp)
+                                    .height(48.dp)
                                     .testTag("activate_device_admin_btn")
                             ) {
                                 Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Activate Device Admin", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Activate Device Admin", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         } else {
                             Button(
@@ -252,20 +275,23 @@ fun SecurityActionsScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(44.dp)
+                                    .height(48.dp)
                                     .testTag("deactivate_device_admin_btn")
                             ) {
                                 Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Deactivate Admin", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Deactivate Admin", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
 
                         Button(
                             onClick = {
+                                val turnScreenOff = com.example.util.DeviceAdminHelper.shouldTurnScreenOffOnLock(context)
                                 val success = viewModel.triggerProgrammaticScreenLock()
                                 isAdminActive = viewModel.isDeviceAdminActive()
-                                if (!success) {
+                                if (!turnScreenOff) {
+                                    Toast.makeText(context, "Lock screen engaged (screen kept ON)", Toast.LENGTH_SHORT).show()
+                                } else if (!success) {
                                     Toast.makeText(context, "Please enable Device Admin privilege first", Toast.LENGTH_LONG).show()
                                 }
                             },
@@ -276,13 +302,88 @@ fun SecurityActionsScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(44.dp)
+                                .height(48.dp)
                                 .testTag("trigger_screen_lock_btn")
                         ) {
                             Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Lock Local Screen Now", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("Lock Local Screen Now", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val sentinelPrefs = remember(context) { context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE) }
+                    var screenPinningEnabled by remember { mutableStateOf(sentinelPrefs.getBoolean("enable_screen_pinning_kiosk", false)) }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Filled.PushPin, contentDescription = null, tint = EmeraldNeon, modifier = Modifier.size(16.dp))
+                                Text("App Pinning / Kiosk Lock", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            Text("Pins app to screen (startLockTask) to prevent Home/Back swipe escape", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                        }
+                        Switch(
+                            checked = screenPinningEnabled,
+                            onCheckedChange = { enabled ->
+                                screenPinningEnabled = enabled
+                                sentinelPrefs.edit().putBoolean("enable_screen_pinning_kiosk", enabled).apply()
+                                Toast.makeText(context, if (enabled) "App Pinning armed for lock tasks" else "App Pinning disabled", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("admin_screen_pinning_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    var turnScreenOffOnLock by remember {
+                        mutableStateOf(
+                            sentinelPrefs.getBoolean(
+                                com.example.util.DeviceAdminHelper.PREF_TURN_SCREEN_OFF_ON_LOCK,
+                                false
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Filled.Lock, contentDescription = null, tint = EmeraldNeon, modifier = Modifier.size(16.dp))
+                                Text("Turn Screen Off on Lock", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            Text("Calls lockNow() to black out display (keep OFF in emulator or while testing)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                        }
+                        Switch(
+                            checked = turnScreenOffOnLock,
+                            onCheckedChange = { enabled ->
+                                turnScreenOffOnLock = enabled
+                                sentinelPrefs.edit().putBoolean(
+                                    com.example.util.DeviceAdminHelper.PREF_TURN_SCREEN_OFF_ON_LOCK,
+                                    enabled
+                                ).apply()
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) "Display will turn off on lock" else "Display will stay ON when locked",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier.testTag("admin_turn_screen_off_switch")
+                        )
                     }
                 }
             }
@@ -521,7 +622,7 @@ fun SecurityActionsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
                             text = "Enrolled Device Admin Console",
                             style = MaterialTheme.typography.titleLarge,
@@ -540,7 +641,7 @@ fun SecurityActionsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.White),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("emergency_lock_all_btn")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("emergency_lock_all_btn")
                     ) {
                         Icon(Icons.Filled.GppBad, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -552,7 +653,9 @@ fun SecurityActionsScreen(
 
                 // Segmented Filter Tabs (All, Online, Offline)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilterChip(
@@ -636,6 +739,7 @@ fun SecurityActionsScreen(
                     selectedDeviceForLock = device
                     wipeConfirmCheck1 = false
                     wipeConfirmCheck2 = false
+                    wipePhraseInput = ""
                     showWipeDialog = true
                 }
             )
@@ -661,7 +765,7 @@ fun SecurityActionsScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "The remote lock payload has been cryptographically signed with RSA-2048 and stored in the background dispatch queue.",
+                        text = "Command saved locally as CREATED. Remote signed dispatch requires the backend issueCommand Cloud Function (ECDSA P-256) and active connectivity.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
                     )
@@ -754,14 +858,13 @@ fun SecurityActionsScreen(
                             ownerPinInput = it
                             pinError = false
                         },
-                        label = { Text("Enter 4-Digit Owner PIN") },
+                        label = { Text("Enter Owner PIN (4-8 Digits)") },
                         singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                         isError = pinError,
                         supportingText = {
                             if (pinError) {
-                                Text("Invalid Secure Token Code. Hint: Use 1234 or 2026")
-                            } else {
-                                Text("Hint: Use 1234 or 2026")
+                                Text("Invalid PIN. Access denied.")
                             }
                         },
                         modifier = Modifier
@@ -800,7 +903,7 @@ fun SecurityActionsScreen(
 
                     Button(
                         onClick = {
-                            if (viewModel.authenticateOwner(ownerPinInput)) {
+                            if (viewModel.authenticateOwner(ownerPinInput.trim())) {
                                 showLockDialog = false
                                 selectedDeviceForLock?.let { dev ->
                                     viewModel.triggerRemoteCommand(dev.id, "UNLOCK_DEVICE")
@@ -897,7 +1000,10 @@ fun SecurityActionsScreen(
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Text(
                         text = "You are initiating a Remote Factory Wipe on '${selectedDeviceForLock?.name}'. This zero-fills memory layers and wipes files permanently.",
                         fontSize = 13.sp,
@@ -1042,7 +1148,8 @@ fun EnrolledDeviceLockCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -1118,7 +1225,7 @@ fun EnrolledDeviceLockCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Battery: ${device.batteryPercentage}% ${if (device.isCharging) "(Charging)" else ""}",
+                        text = "Battery: ${if (device.batteryPercentage >= 0) "${device.batteryPercentage}%" else "UNAVAILABLE"} ${if (device.isCharging) "(Charging)" else ""}",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

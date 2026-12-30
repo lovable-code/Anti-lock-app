@@ -5,30 +5,34 @@ import androidx.room.PrimaryKey
 
 @Entity(tableName = "devices")
 data class DeviceEntity(
-    @PrimaryKey val id: String, // device unique id, e.g. sentinel-01
+    @PrimaryKey val id: String,
     val name: String,
     val manufacturer: String,
     val model: String,
     val androidVersion: String,
     val securityPatch: String,
-    val batteryPercentage: Int,
+    val batteryPercentage: Int, // -1 = UNAVAILABLE
     val isCharging: Boolean,
-    val networkStatus: String, // "Wi-Fi (SentinelNet)", "LTE", "Offline"
-    val storageTotalGb: Double,
-    val storageUsedGb: Double,
-    val ramTotalGb: Double,
-    val ramUsedGb: Double,
+    val networkStatus: String, // "Wi-Fi", "Cellular", "Offline", "UNKNOWN"
+    val storageTotalGb: Double, // -1.0 = UNAVAILABLE
+    val storageUsedGb: Double, // -1.0 = UNAVAILABLE
+    val ramTotalGb: Double, // -1.0 = UNAVAILABLE
+    val ramUsedGb: Double, // -1.0 = UNAVAILABLE
     val isOnline: Boolean,
     val lastActiveTime: Long,
-    val healthScore: Int, // 0 to 100
-    val latitude: Double,
-    val longitude: Double,
-    val locationAccuracyMeters: Float,
+    val healthScore: Int, // 0..100, -1 = UNAVAILABLE
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationAccuracyMeters: Float, // -1f = UNAVAILABLE
     val isLostMode: Boolean,
     val customLostMessage: String = "",
     val customLostContact: String = "",
     val isLocked: Boolean = false,
-    val isAlarmActive: Boolean = false
+    val isAlarmActive: Boolean = false,
+    val ownerId: String = "",
+    val enrollmentState: String = "UNENROLLED", // UNENROLLED, ENROLLED, REVOKED
+    val provisioningLevel: String = "NOT PROVISIONED", // DEVICE OWNER, DEVICE ADMIN (LIMITED), NOT PROVISIONED
+    val telemetryTimestamp: Long = 0L
 )
 
 @Entity(tableName = "audit_logs")
@@ -42,19 +46,19 @@ data class AuditLogEntity(
 
 @Entity(tableName = "commands")
 data class CommandEntity(
-    @PrimaryKey val commandId: String, // e.g. uuid
-    val type: String, // "GET_STATUS", "REQUEST_LOCATION", "LOCK_DEVICE", "START_LOST_MODE", "PLAY_ALARM", "WIPE_DEVICE"
+    @PrimaryKey val commandId: String,
+    val type: String,
     val targetDeviceId: String,
     val senderId: String,
     val timestamp: Long,
     val payloadJson: String,
-    val status: String, // "Pending", "Sent", "Received", "Completed", "Failed"
-    val signature: String
-)
-
-@Entity(tableName = "master_pin")
-data class MasterPinEntity(
-    @PrimaryKey val id: String = "master_pin_id",
-    val pin: String,
-    val updatedAt: Long
+    val status: String, // CREATED, AUTHORIZED, DELIVERED, RECEIVED, VERIFYING, EXECUTING, SUCCEEDED, FAILED, EXPIRED, REJECTED
+    val signature: String,
+    val ownerId: String = "",
+    val issuedAt: Long = 0L,
+    val expiresAt: Long = 0L,
+    val nonce: String = "",
+    val protocolVersion: Int = 2,
+    val errorMessage: String = "",
+    val executedAt: Long = 0L
 )

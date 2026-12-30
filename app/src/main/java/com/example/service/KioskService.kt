@@ -12,8 +12,10 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
+import com.example.util.PolicyEnforcementManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -23,7 +25,8 @@ import kotlinx.coroutines.launch
 class KioskService : Service() {
 
     private val job = SupervisorJob()
-    private val serviceScope = CoroutineScope(Dispatchers.Main + job)
+    private val serviceScope = CoroutineScope(Dispatchers.IO + job)
+    private var enforcementJob: Job? = null
 
     companion object {
         private const val TAG = "KioskService"
@@ -35,21 +38,29 @@ class KioskService : Service() {
         const val ACTION_STOP_KIOSK = "com.example.ACTION_STOP_KIOSK"
 
         fun startService(context: Context) {
-            val intent = Intent(context, KioskService::class.java).apply {
-                action = ACTION_START_KIOSK
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                val intent = Intent(context, KioskService::class.java).apply {
+                    action = ACTION_START_KIOSK
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start KioskService: ${e.message}", e)
             }
         }
 
         fun stopService(context: Context) {
-            val intent = Intent(context, KioskService::class.java).apply {
-                action = ACTION_STOP_KIOSK
+            try {
+                val intent = Intent(context, KioskService::class.java).apply {
+                    action = ACTION_STOP_KIOSK
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to stop KioskService: ${e.message}")
             }
-            context.startService(intent)
         }
     }
 
@@ -63,6 +74,7 @@ class KioskService : Service() {
 
         if (action == ACTION_STOP_KIOSK) {
             Log.i(TAG, "Stopping Kiosk Enforcement Service upon request.")
+            enforcementJob?.cancel()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -70,44 +82,46 @@ class KioskService : Service() {
 
         Log.i(TAG, "Starting Kiosk Mode Enforcement Service.")
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed in KioskService: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         startKioskEnforcementLoop()
-
         return START_STICKY
     }
 
     private fun startKioskEnforcementLoop() {
-        serviceScope.launch {
+        if (enforcementJob?.isActive == true) return
+        enforcementJob = serviceScope.launch {
             while (isActive) {
                 try {
                     val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
                     val isKioskEnabled = prefs.getBoolean("kiosk_mode_enabled", false) ||
                         prefs.getBoolean("central_lock_enforced", false) ||
-                        com.example.util.PolicyEnforcementManager.isPolicyLocked(applicationContext)
+                        PolicyEnforcementManager.isPolicyLocked(applicationContext)
 
                     if (isKioskEnabled) {
-                        // 1. Enforce App Foreground
-                        if (!MainActivity.isMainActivityInForeground) {
+                        if (!MainActivity.isMainActivityInForeground && System.currentTimeMillis() >= MainActivity.unlockGracePeriodUntil) {
                             Log.w(TAG, "Kiosk Violation: App exited foreground. Initiating secure relaunch...")
                             MainActivity.relaunchFromApplication(applicationContext)
+                            val pinIntent = Intent("com.example.ACTION_ENFORCE_PINNING").apply {
+                                setPackage(packageName)
+                            }
+                            sendBroadcast(pinIntent)
                         }
-
-                        // 2. Broadcast pinning reinforcement signal
-                        val pinIntent = Intent("com.example.ACTION_ENFORCE_PINNING").apply {
-                            setPackage(packageName)
-                        }
-                        sendBroadcast(pinIntent)
                     } else {
-                        // Kiosk mode got turned off, stop service
                         Log.i(TAG, "Kiosk mode disabled in preferences. Shutting down guard daemon.")
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
@@ -116,7 +130,7 @@ class KioskService : Service() {
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in kiosk enforcement loop", e)
                 }
-                delay(1500L)
+                delay(10_000L)
             }
         }
     }
@@ -130,8 +144,8 @@ class KioskService : Service() {
             ).apply {
                 description = "Enforces non-bypassable screen pinning and launcher overriding for secure terminal kiosk policy."
             }
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.createNotificationChannel(channel)
         }
     }
 
@@ -147,13 +161,13 @@ class KioskService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("🛡️ SentinelX Kiosk Mode Active")
+            .setContentTitle("SentinelX Kiosk Mode Active")
             .setContentText("Continuous lock task reinforcement & system interface lock active.")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setColor(0xFF00E676.toInt()) // Emerald Neon Color
+            .setColor(0xFF00E676.toInt())
             .build()
     }
 
@@ -161,7 +175,9 @@ class KioskService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        enforcementJob?.cancel()
         serviceScope.cancel()
         Log.i(TAG, "Kiosk mode daemon destroyed.")
     }
 }
+

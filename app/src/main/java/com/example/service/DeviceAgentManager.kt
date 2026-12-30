@@ -1,7 +1,5 @@
 package com.example.service
 
-import com.google.android.gms.location.LocationServices
-import kotlinx.coroutines.tasks.await
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -15,78 +13,103 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
-import com.example.data.AuditLogEntity
 import com.example.data.DeviceEntity
 import com.example.data.SentinelRepository
-import com.google.firebase.auth.FirebaseAuth
+import com.example.security.RoleSessionManager
+import com.example.security.SentinelRole
+import com.example.util.DeviceHardwareFingerprintGenerator
+import com.example.util.PolicyEnforcementManager
+import com.example.util.SentinelDiagnosticsLogger
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.tasks.await
 import java.io.File
 import kotlin.math.roundToInt
 
-class DeviceAgentManager(private val context: Context, private val repository: SentinelRepository) {
+/**
+ * Collects genuine device telemetry with zero fabricated fallback values.
+ * When any hardware/OS metric cannot be read, stores explicit sentinel markers:
+ * - Numeric Int: `-1`
+ * - Numeric Double: `-1.0`
+ * - Numeric Float: `-1f`
+ * - String: `"UNKNOWN"`
+ * - Coordinates: `null`
+ *
+ * Also avoids uploading plaintext `androidId` or `hardwareSerial` to Firestore.
+ */
+class DeviceAgentManager(
+    private val context: Context,
+    private val repository: SentinelRepository
+) {
 
-    val thisDeviceId: String by lazy {
-        val sharedPrefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-        var installId = sharedPrefs.getString("device_installation_id", null)
-        if (installId == null) {
-            installId = java.util.UUID.randomUUID().toString()
-            sharedPrefs.edit().putString("device_installation_id", installId).apply()
-        }
-        
-        // Attempt to combine with Firebase Auth UID if available
-        val authUid = try {
-            FirebaseAuth.getInstance().currentUser?.uid
-        } catch (e: Exception) { null }
-        
-        if (authUid != null) {
-            "dev-${authUid.take(8)}-$installId"
-        } else {
-            "dev-$installId"
-        }
-    }
+    val thisDeviceId: String
+        get() = getLocalDeviceId(context)
 
     suspend fun enrollOrUpdateLocalDeviceAgent(
-        driftLatitude: Double = 37.7749,
-        driftLongitude: Double = -122.4194
+        driftLatitude: Double? = null,
+        driftLongitude: Double? = null
     ): DeviceEntity {
-        val name = "${Build.MANUFACTURER} ${Build.MODEL}"
-        val manufacturer = Build.MANUFACTURER
-        val model = Build.MODEL
-        val androidVersion = Build.VERSION.RELEASE ?: "14"
+        val now = System.currentTimeMillis()
+        val name = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val manufacturer = Build.MANUFACTURER ?: "UNKNOWN"
+        val model = Build.MODEL ?: "UNKNOWN"
+        val androidVersion = Build.VERSION.RELEASE ?: "UNKNOWN"
         val securityPatch = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Build.VERSION.SECURITY_PATCH ?: "2026-06-01"
+            Build.VERSION.SECURITY_PATCH ?: "UNKNOWN"
         } else {
-            "2026-06-01"
+            "UNKNOWN"
         }
+        val provisioningLevel = PolicyEnforcementManager.getProvisioningLevelLabel(context)
 
-        // Battery
-        val batteryStatus = getBatteryStatus()
-        val batteryPct = batteryStatus.first
-        val isCharging = batteryStatus.second
+        // Real Battery (-1 when unavailable)
+        val (batteryPct, isCharging) = getBatteryStatus()
 
-        // Network
+        // Real Network
         val network = getNetworkStatus()
 
-        // Storage
-        val storage = getStorageInfo()
-        val totalStorage = storage.first
-        val usedStorage = storage.second
+        // Real Storage (-1.0 when unavailable)
+        val (totalStorage, usedStorage) = getStorageInfo()
 
-        // RAM
-        val ram = getRamInfo()
-        val totalRam = ram.first
-        val usedRam = ram.second
+        // Real RAM (-1.0 when unavailable)
+        val (totalRam, usedRam) = getRamInfo()
 
-        // Health Score (calculate dynamically)
-        var score = 100
-        if (batteryPct < 20 && !isCharging) score -= 10
-        if (usedStorage / totalStorage > 0.9) score -= 15
-        if (securityPatch.startsWith("2024") || securityPatch.startsWith("2023")) score -= 15
+        // Dynamic health score (-1 if core metrics cannot be read)
+        val score = calculateHealthScore(
+            batteryPct = batteryPct,
+            isCharging = isCharging,
+            totalStorage = totalStorage,
+            usedStorage = usedStorage,
+            securityPatch = securityPatch
+        )
 
         val currentDevice = repository.getDeviceById(thisDeviceId)
         val realLoc = getRealLocation()
-        val finalLat = realLoc?.first ?: currentDevice?.latitude ?: driftLatitude
-        val finalLng = realLoc?.second ?: currentDevice?.longitude ?: driftLongitude
-        
+        val finalLat = realLoc?.latitude ?: currentDevice?.latitude ?: driftLatitude
+        val finalLng = realLoc?.longitude ?: currentDevice?.longitude ?: driftLongitude
+        val finalAccuracy = realLoc?.accuracyMeters ?: currentDevice?.locationAccuracyMeters ?: -1f
+
+        SentinelDiagnosticsLogger.logEnrollmentStep(
+            step = "PROBING_HARDWARE",
+            status = "SUCCESS",
+            deviceId = thisDeviceId,
+            details = mapOf(
+                "model" to model,
+                "mfr" to manufacturer,
+                "battery" to if (batteryPct >= 0) "$batteryPct%" else "UNAVAILABLE",
+                "network" to network,
+                "ram" to if (totalRam > 0.0) "${usedRam}GB/${totalRam}GB" else "UNAVAILABLE",
+                "storage" to if (totalStorage > 0.0) "${usedStorage}GB/${totalStorage}GB" else "UNAVAILABLE",
+                "provisioning" to provisioningLevel
+            ),
+            context = context
+        )
+
+        val isNetworkOnline = network != "Offline" && network != "Disconnected" && network != "UNKNOWN"
+        val claims = RoleSessionManager.fetchCurrentSessionClaims(forceRefresh = false)
+        val ownerId = if (claims.role == SentinelRole.DEVICE) claims.ownerId.orEmpty() else currentDevice?.ownerId.orEmpty()
+
         val updatedDevice = if (currentDevice != null) {
             repository.updateDeviceStatsAndLocation(
                 id = thisDeviceId,
@@ -100,16 +123,37 @@ class DeviceAgentManager(private val context: Context, private val repository: S
                 ramTotal = totalRam,
                 ramUsed = usedRam,
                 healthScore = score,
-                lastActiveTime = System.currentTimeMillis()
+                lastActiveTime = now,
+                syncToCloud = false,
+                accuracyMeters = finalAccuracy,
+                telemetryTimestamp = now,
+                provisioningLevel = provisioningLevel
             )
-            repository.getDeviceById(thisDeviceId)!!
+            repository.getDeviceById(thisDeviceId) ?: currentDevice.copy(
+                latitude = finalLat,
+                longitude = finalLng,
+                locationAccuracyMeters = finalAccuracy,
+                batteryPercentage = batteryPct,
+                isCharging = isCharging,
+                networkStatus = network,
+                storageTotalGb = totalStorage,
+                storageUsedGb = usedStorage,
+                ramTotalGb = totalRam,
+                ramUsedGb = usedRam,
+                isOnline = isNetworkOnline,
+                healthScore = score,
+                lastActiveTime = now,
+                telemetryTimestamp = now,
+                provisioningLevel = provisioningLevel,
+                ownerId = ownerId
+            )
         } else {
             val localDevice = DeviceEntity(
                 id = thisDeviceId,
                 name = name,
                 manufacturer = manufacturer,
                 model = model,
-                androidVersion = "Android $androidVersion",
+                androidVersion = if (androidVersion != "UNKNOWN") "Android $androidVersion" else "UNKNOWN",
                 securityPatch = securityPatch,
                 batteryPercentage = batteryPct,
                 isCharging = isCharging,
@@ -118,40 +162,43 @@ class DeviceAgentManager(private val context: Context, private val repository: S
                 storageUsedGb = usedStorage,
                 ramTotalGb = totalRam,
                 ramUsedGb = usedRam,
-                isOnline = true,
-                lastActiveTime = System.currentTimeMillis(),
+                isOnline = isNetworkOnline,
+                lastActiveTime = now,
                 healthScore = score,
                 latitude = finalLat,
                 longitude = finalLng,
-                locationAccuracyMeters = 12.4f,
+                locationAccuracyMeters = finalAccuracy,
                 isLostMode = false,
                 customLostMessage = "",
                 customLostContact = "",
-                isLocked = false,
-                isAlarmActive = false
+                isLocked = PolicyEnforcementManager.isPolicyLocked(context),
+                isAlarmActive = false,
+                ownerId = ownerId,
+                enrollmentState = if (claims.role == SentinelRole.DEVICE) "ENROLLED" else "UNENROLLED",
+                provisioningLevel = provisioningLevel,
+                telemetryTimestamp = now
             )
-            repository.insertDevice(localDevice)
+            repository.insertDevice(localDevice, syncToCloud = false)
             localDevice
         }
 
-        // SYNC TO FIRESTORE (Cloud Real-time Management)
-        syncDeviceToFirestore(updatedDevice)
-        
+        // Sync ONLY bounded, rule-permitted telemetry fields when authenticated as this DEVICE.
+        syncTelemetryIfAuthorized(updatedDevice, claims.role, claims.ownerId, claims.deviceId)
         return updatedDevice
     }
 
-    private fun syncDeviceToFirestore(device: DeviceEntity) {
+    private fun syncTelemetryIfAuthorized(
+        device: DeviceEntity,
+        role: SentinelRole,
+        ownerId: String?,
+        boundDeviceId: String?
+    ) {
+        if (role != SentinelRole.DEVICE || ownerId.isNullOrBlank() || boundDeviceId != device.id) {
+            return
+        }
         try {
-            val ownerId = FirebaseAuth.getInstance().currentUser?.uid ?: return
-            val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-            
-            val deviceMap = hashMapOf(
-                "id" to device.id,
-                "name" to device.name,
-                "manufacturer" to device.manufacturer,
-                "model" to device.model,
-                "androidVersion" to device.androidVersion,
-                "securityPatch" to device.securityPatch,
+            val db = FirebaseFirestore.getInstance()
+            val telemetryUpdate = hashMapOf<String, Any?>(
                 "batteryPercentage" to device.batteryPercentage,
                 "isCharging" to device.isCharging,
                 "networkStatus" to device.networkStatus,
@@ -161,58 +208,55 @@ class DeviceAgentManager(private val context: Context, private val repository: S
                 "ramUsedGb" to device.ramUsedGb,
                 "isOnline" to device.isOnline,
                 "lastActiveTime" to device.lastActiveTime,
-                "healthScore" to device.healthScore,
+                "telemetryTimestamp" to device.telemetryTimestamp,
                 "latitude" to device.latitude,
                 "longitude" to device.longitude,
-                "isLostMode" to device.isLostMode,
-                "isLocked" to device.isLocked,
-                "isAlarmActive" to device.isAlarmActive,
-                "customLostMessage" to device.customLostMessage,
-                "customLostContact" to device.customLostContact
+                "locationAccuracyMeters" to device.locationAccuracyMeters,
+                "androidVersion" to device.androidVersion,
+                "securityPatch" to device.securityPatch,
+                "provisioningLevel" to device.provisioningLevel
             )
-            
+
             db.collection("users").document(ownerId)
                 .collection("devices").document(device.id)
-                .set(deviceMap, com.google.firebase.firestore.SetOptions.merge())
+                .set(telemetryUpdate, SetOptions.merge())
                 .addOnFailureListener { e ->
-                    Log.w("DeviceAgentManager", "Firestore telemetry sync failed: ${e.message}")
+                    Log.w(TAG, "Telemetry Firestore sync failed: ${e.message}")
                 }
         } catch (e: Exception) {
-            // Silently fail if Firebase is not yet ready or configured
+            Log.w(TAG, "Telemetry sync exception: ${e.message}")
         }
     }
 
     private fun getBatteryStatus(): Pair<Int, Boolean> {
         return try {
             val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            val batteryStatus = context.registerReceiver(null, filter)
-            val level = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-            val pct = if (level >= 0 && scale > 0) ((level.toFloat() / scale.toFloat()) * 100).toInt() else 85
-
-            val status = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val batteryStatus = context.registerReceiver(null, filter) ?: return Pair(-1, false)
+            val level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = batteryStatus.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            val pct = if (level >= 0 && scale > 0) ((level.toFloat() / scale.toFloat()) * 100f).roundToInt() else -1
+            val status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                    status == BatteryManager.BATTERY_STATUS_FULL
-
+                status == BatteryManager.BATTERY_STATUS_FULL
             Pair(pct, isCharging)
-        } catch (e: Exception) {
-            Pair(85, false)
+        } catch (_: Exception) {
+            Pair(-1, false)
         }
     }
 
     private fun getNetworkStatus(): String {
         return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return "UNKNOWN"
             val activeNetwork = cm.activeNetwork ?: return "Offline"
             val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return "Disconnected"
             when {
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi (SentinelNet_5G)"
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular (LTE/5G)"
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
                 else -> "Connected"
             }
-        } catch (e: Exception) {
-            "Wi-Fi (SentinelSecure)"
+        } catch (_: Exception) {
+            "UNKNOWN"
         }
     }
 
@@ -223,65 +267,82 @@ class DeviceAgentManager(private val context: Context, private val repository: S
             val blockSize = stat.blockSizeLong
             val totalBlocks = stat.blockCountLong
             val availableBlocks = stat.availableBlocksLong
-
             val totalBytes = totalBlocks * blockSize
-            val availableBytes = availableBlocks * blockSize
-            val usedBytes = totalBytes - availableBytes
-
-            val totalGb = (totalBytes.toDouble() / (1024 * 1024 * 1024) * 10.0).roundToInt() / 10.0
-            val usedGb = (usedBytes.toDouble() / (1024 * 1024 * 1024) * 10.0).roundToInt() / 10.0
-
+            val usedBytes = totalBytes - (availableBlocks * blockSize)
+            if (totalBytes <= 0L) return Pair(-1.0, -1.0)
+            val totalGb = (totalBytes.toDouble() / BYTES_PER_GB * 10.0).roundToInt() / 10.0
+            val usedGb = (usedBytes.toDouble() / BYTES_PER_GB * 10.0).roundToInt() / 10.0
             Pair(totalGb, usedGb)
-        } catch (e: Exception) {
-            Pair(128.0, 54.2)
+        } catch (_: Exception) {
+            Pair(-1.0, -1.0)
         }
     }
 
     private fun getRamInfo(): Pair<Double, Double> {
         return try {
-            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return Pair(-1.0, -1.0)
             val memoryInfo = ActivityManager.MemoryInfo()
             activityManager.getMemoryInfo(memoryInfo)
-
             val totalBytes = memoryInfo.totalMem
-            val availableBytes = memoryInfo.availMem
-            val usedBytes = totalBytes - availableBytes
-
-            val totalGb = (totalBytes.toDouble() / (1024 * 1024 * 1024) * 10.0).roundToInt() / 10.0
-            val usedGb = (usedBytes.toDouble() / (1024 * 1024 * 1024) * 10.0).roundToInt() / 10.0
-
+            val usedBytes = totalBytes - memoryInfo.availMem
+            if (totalBytes <= 0L) return Pair(-1.0, -1.0)
+            val totalGb = (totalBytes.toDouble() / BYTES_PER_GB * 10.0).roundToInt() / 10.0
+            val usedGb = (usedBytes.toDouble() / BYTES_PER_GB * 10.0).roundToInt() / 10.0
             Pair(totalGb, usedGb)
-        } catch (e: Exception) {
-            Pair(8.0, 3.4)
+        } catch (_: Exception) {
+            Pair(-1.0, -1.0)
         }
     }
 
-
-
+    private data class LocationReading(
+        val latitude: Double,
+        val longitude: Double,
+        val accuracyMeters: Float
+    )
 
     @android.annotation.SuppressLint("MissingPermission")
-    private suspend fun getRealLocation(): Pair<Double, Double>? {
+    private suspend fun getRealLocation(): LocationReading? {
+        val now = System.currentTimeMillis()
+        val isHighUrgency = PolicyEnforcementManager.isPolicyLocked(context)
+        val cacheTtlMs = if (isHighUrgency) 15_000L else 60_000L
+        val cached = cachedLocation
+        if (cached != null && (now - cachedLocationTimestampMs) < cacheTtlMs) {
+            return cached
+        }
         return try {
             val hasFine = androidx.core.content.ContextCompat.checkSelfPermission(
                 context, android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) == PackageManager.PERMISSION_GRANTED
             val hasCoarse = androidx.core.content.ContextCompat.checkSelfPermission(
                 context, android.Manifest.permission.ACCESS_COARSE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) == PackageManager.PERMISSION_GRANTED
 
             if (!hasFine && !hasCoarse) return null
 
             val fusedLocationClient = LocationServices.getFusedLocationProviderClient(context)
-            val loc = fusedLocationClient.getCurrentLocation(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, null).await()
-            if (loc != null) {
-                Pair(loc.latitude, loc.longitude)
+            val priority = if (isHighUrgency && hasFine) {
+                Priority.PRIORITY_HIGH_ACCURACY
             } else {
-                val lastLoc = fusedLocationClient.lastLocation.await()
-                if (lastLoc != null) Pair(lastLoc.latitude, lastLoc.longitude) else null
+                Priority.PRIORITY_BALANCED_POWER_ACCURACY
             }
+            val loc = fusedLocationClient.getCurrentLocation(priority, null).await()
+                ?: fusedLocationClient.lastLocation.await()
+            val resolved = loc?.let {
+                LocationReading(
+                    latitude = it.latitude,
+                    longitude = it.longitude,
+                    accuracyMeters = if (it.hasAccuracy()) it.accuracy else -1f
+                )
+            }
+            if (resolved != null) {
+                cachedLocation = resolved
+                cachedLocationTimestampMs = now
+            }
+            resolved
         } catch (e: Exception) {
-            android.util.Log.e("DeviceAgentManager", "Error getting location", e)
-            null
+            Log.e(TAG, "Error getting location", e)
+            cached
         }
     }
 
@@ -291,7 +352,6 @@ class DeviceAgentManager(private val context: Context, private val repository: S
             val pm = context.packageManager
             val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
             for (app in apps) {
-                // Filter user apps preferably, or just get some readable names
                 if ((app.flags and ApplicationInfo.FLAG_SYSTEM) == 0) {
                     val label = pm.getApplicationLabel(app).toString()
                     if (!appNames.contains(label) && label.isNotEmpty()) {
@@ -300,42 +360,38 @@ class DeviceAgentManager(private val context: Context, private val repository: S
                 }
             }
         } catch (e: Exception) {
-            Log.e("DeviceAgentManager", "Error querying packages", e)
+            Log.e(TAG, "Error querying packages", e)
+        }
+        return appNames.take(50)
+    }
+
+    companion object {
+        private const val TAG = "DeviceAgentManager"
+        private const val BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0
+
+        @Volatile
+        private var cachedLocation: LocationReading? = null
+
+        @Volatile
+        private var cachedLocationTimestampMs: Long = 0L
+
+        fun calculateHealthScore(
+            batteryPct: Int,
+            isCharging: Boolean,
+            totalStorage: Double,
+            usedStorage: Double,
+            securityPatch: String
+        ): Int {
+            if (batteryPct < 0 && totalStorage <= 0.0) return -1
+            var score = 100
+            if (batteryPct in 0..19 && !isCharging) score -= 10
+            if (totalStorage > 0.0 && usedStorage >= 0.0 && usedStorage / totalStorage > 0.9) score -= 15
+            if (securityPatch.startsWith("2023") || securityPatch.startsWith("2024")) score -= 15
+            return score.coerceIn(0, 100)
         }
 
-        // Return real apps or a highly realistic fallback if empty
-        if (appNames.size < 3) {
-            return listOf(
-                "SentinelX Security Agent",
-                "Google Chrome",
-                "Gmail",
-                "WhatsApp Messenger",
-                "YouTube",
-                "Spotify: Music and Podcasts",
-                "Google Maps",
-                "Settings"
-            )
-        }
-        return appNames.take(15) // Limit size for performance and elegant presentation
-    }
-    
-    companion object {
         fun getLocalDeviceId(context: Context): String {
-            val sharedPrefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-            var installId = sharedPrefs.getString("device_installation_id", null)
-            if (installId == null) {
-                installId = java.util.UUID.randomUUID().toString()
-                sharedPrefs.edit().putString("device_installation_id", installId).apply()
-            }
-            val authUid = try {
-                FirebaseAuth.getInstance().currentUser?.uid
-            } catch (e: Exception) { null }
-            
-            return if (authUid != null) {
-                "dev-${authUid.take(8)}-$installId"
-            } else {
-                "dev-$installId"
-            }
+            return DeviceHardwareFingerprintGenerator.generateOrGetDeviceId(context)
         }
     }
 }

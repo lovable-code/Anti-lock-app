@@ -6,14 +6,17 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -33,6 +36,11 @@ import com.example.data.DeviceEntity
 import com.example.ui.SentinelViewModel
 import com.example.ui.theme.EmeraldNeon
 import com.example.ui.theme.DangerRed
+import com.example.ui.theme.AlertOrange
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontFamily
 import com.example.util.DeviceDiagnosticHelper
@@ -53,6 +61,19 @@ import androidx.camera.view.PreviewView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import com.google.android.gms.maps.model.CameraPosition
+import com.google.android.gms.maps.model.LatLng
+import com.google.android.gms.maps.CameraUpdateFactory
+import com.google.maps.android.compose.GoogleMap
+import com.google.maps.android.compose.Marker
+import com.google.maps.android.compose.Circle as MapCircle
+import com.google.maps.android.compose.MapProperties
+import com.google.maps.android.compose.MapType
+import com.google.maps.android.compose.MapUiSettings
+import com.google.maps.android.compose.rememberCameraPositionState
+import com.google.maps.android.compose.rememberUpdatedMarkerState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,18 +86,57 @@ fun DashboardScreen(
     var selectedDevice by remember { mutableStateOf<DeviceEntity?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     
-    var showPermissionsDialog by remember { 
+    val prefs = remember { context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE) }
+    var userDismissedPermissions by remember {
+        mutableStateOf(prefs.getBoolean("user_dismissed_permissions_dialog", false))
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isCameraPermitted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    var isLocationPermitted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED)
+    }
+    var isOverlayPermitted by remember {
+        mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(context))
+    }
+    var isAdminPermitted by remember {
         mutableStateOf(
-            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED ||
-            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED ||
-            (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(context)) ||
-            !(context.getSystemService(android.content.Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager).isAdminActive(android.content.ComponentName(context, com.example.receiver.SentinelDeviceAdminReceiver::class.java))
-        ) 
+            try {
+                val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
+                dpm?.isAdminActive(android.content.ComponentName(context, com.example.receiver.SentinelDeviceAdminReceiver::class.java)) == true
+            } catch (_: Throwable) {
+                false
+            }
+        )
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                isCameraPermitted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                isLocationPermitted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                isOverlayPermitted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(context)
+                isAdminPermitted = try {
+                    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
+                    dpm?.isAdminActive(android.content.ComponentName(context, com.example.receiver.SentinelDeviceAdminReceiver::class.java)) == true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val hasMissingPermissions = !isCameraPermitted || !isLocationPermitted || !isOverlayPermitted || !isAdminPermitted
+
+    var showPermissionsDialog by remember { 
+        mutableStateOf(hasMissingPermissions && !userDismissedPermissions) 
     }
 
 
     // Diagnostic Remote Management States
-    val diagnosticReport by viewModel.diagnosticReport.collectAsState()
+    val diagnosticReport by viewModel.diagnosticReport.collectAsStateWithLifecycle()
     var showDiagnosticDialog by remember { mutableStateOf(false) }
 
     // Device Enrollment Dialog States
@@ -104,27 +164,163 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Current Logged-in Profile
+        // Current Logged-in Profile & Sentinel Role Claims
         item {
-            val currentUser = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+            val sessionClaims by viewModel.sessionClaims.collectAsStateWithLifecycle()
+            val isSparkModeActive by viewModel.isSparkModeActive.collectAsStateWithLifecycle()
+            val sparkFreeModeEnabled by viewModel.sparkFreeModeEnabled.collectAsStateWithLifecycle()
+            val cloudStatusMessage by viewModel.cloudStatusMessage.collectAsStateWithLifecycle()
+            val isCloudBusy by viewModel.isCloudBusy.collectAsStateWithLifecycle()
+            val currentUser = remember(sessionClaims) {
+                try { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser } catch (_: Exception) { null }
+            }
             if (currentUser != null) {
+                val roleLabel = when {
+                    sessionClaims.role != com.example.security.SentinelRole.UNAUTHENTICATED -> sessionClaims.role.name
+                    isSparkModeActive || sparkFreeModeEnabled -> "FREE FIRESTORE (OWNER)"
+                    else -> "NO ADMIN ROLE CLAIM"
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha=0.3f), RoundedCornerShape(12.dp))
                 ) {
-                    Row(modifier = Modifier.padding(16.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column {
-                            Text("Current Profile", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
-                            Text(currentUser.email ?: "Anonymous User", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface)
+                    Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("Current Profile • $roleLabel", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                                Text(currentUser.email ?: currentUser.uid.take(16), fontWeight = FontWeight.Bold, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                            }
+                            Button(
+                                onClick = {
+                                    try { com.google.firebase.auth.FirebaseAuth.getInstance().signOut() } catch (e: Exception) { Log.w("DashboardScreen", "Sign-out failed", e) }
+                                    viewModel.refreshSessionClaims(false)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                            ) {
+                                Text("LOG OUT", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
-                        Button(
-                            onClick = {
-                                com.google.firebase.auth.FirebaseAuth.getInstance().signOut()
-                                com.example.MainActivity.relaunchFromApplication(context)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+
+                        if (sessionClaims.role == com.example.security.SentinelRole.UNAUTHENTICATED) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = if (sparkFreeModeEnabled) "Free Spark Mode (Direct Firestore)" else "Enterprise Mode (Cloud Functions)",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (sparkFreeModeEnabled) {
+                                            "No billing card needed. Sign in with the same email on both phones after publishing firestore.rules."
+                                        } else {
+                                            "Requires Blaze plan & deployed Cloud Functions v2 backend."
+                                        },
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                    )
+                                }
+                                Switch(
+                                    checked = sparkFreeModeEnabled,
+                                    onCheckedChange = { viewModel.setSparkFreeModeEnabled(it) },
+                                    modifier = Modifier.testTag("spark_free_mode_switch")
+                                )
+                            }
+
+                            if (!sparkFreeModeEnabled) {
+                                OutlinedButton(
+                                    enabled = !isCloudBusy,
+                                    onClick = {
+                                        viewModel.bootstrapAdminRole { _, message ->
+                                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().testTag("bootstrap_admin_role_btn")
+                                ) {
+                                    Text(
+                                        text = if (isCloudBusy) "Provisioning Admin Claim..." else "Activate Admin Role Claim",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!cloudStatusMessage.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().clickable { viewModel.dismissCloudStatusMessage() }
+                            ) {
+                                Text(
+                                    text = cloudStatusMessage ?: "",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adaptive Security Banner when permissions are pending
+        if (hasMissingPermissions) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, AlertOrange.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        .clickable { showPermissionsDialog = true }
+                        .testTag("adaptive_security_mode_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .padding(14.dp)
+                            .fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .background(AlertOrange.copy(alpha = 0.15f), CircleShape)
+                                .padding(8.dp)
                         ) {
-                            Text("LOG OUT", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = "Adaptive Security",
+                                tint = AlertOrange,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "ADAPTIVE SECURITY MODE ACTIVE",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AlertOrange,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Some security permissions are pending. SentinelX is operating safely in resilient mode without crashing. Tap to configure full hardware security.",
+                                fontSize = 11.sp,
+                                color = Color.LightGray,
+                                lineHeight = 14.sp
+                            )
+                        }
+                        TextButton(
+                            onClick = { showPermissionsDialog = true },
+                            colors = ButtonDefaults.textButtonColors(contentColor = AlertOrange)
+                        ) {
+                            Text("Configure", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -241,7 +437,7 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = "SentinelX Threat Shield",
                                 style = MaterialTheme.typography.titleMedium,
@@ -315,7 +511,7 @@ fun DashboardScreen(
 
         // Persistent Foreground Service Active Banner
         item {
-            var isServiceRunning by remember { mutableStateOf(true) }
+            val isServiceRunning by com.example.service.SentinelForegroundService.isServiceRunningFlow.collectAsStateWithLifecycle()
             val context = LocalContext.current
 
             Card(
@@ -376,11 +572,20 @@ fun DashboardScreen(
                     Switch(
                         checked = isServiceRunning,
                         onCheckedChange = { checked ->
-                            isServiceRunning = checked
                             if (checked) {
                                 com.example.service.SentinelForegroundService.startService(context)
                             } else {
-                                com.example.service.SentinelForegroundService.stopService(context)
+                                if (com.example.util.PolicyEnforcementManager.isPolicyLocked(context) ||
+                                    com.example.util.PolicyEnforcementManager.isDeviceOwner(context)
+                                ) {
+                                    Toast.makeText(
+                                        context,
+                                        "Security service cannot be stopped while locked or running as Device Owner.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    com.example.service.SentinelForegroundService.stopService(context)
+                                }
                             }
                         },
                         colors = SwitchDefaults.colors(
@@ -397,7 +602,7 @@ fun DashboardScreen(
         // SYSTEM SHIELD: SECURE KIOSK SYSTEM ENFORCER
         // -------------------------------------------------------------
         item {
-            val isKioskEnabled by viewModel.isKioskModeEnabled.collectAsState()
+            val isKioskEnabled by viewModel.isKioskModeEnabled.collectAsStateWithLifecycle()
             val context = LocalContext.current
 
             Card(
@@ -566,11 +771,124 @@ fun DashboardScreen(
         }
 
         // -------------------------------------------------------------
+        // UNRESTRICTED BACKGROUND EXECUTION (BATTERY OPTIMIZATION)
+        // -------------------------------------------------------------
+        item {
+            val context = LocalContext.current
+            val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager }
+            var isIgnoringBatteryOptimizations by remember {
+                mutableStateOf(
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && powerManager != null) {
+                        powerManager.isIgnoringBatteryOptimizations(context.packageName)
+                    } else true
+                )
+            }
+
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && powerManager != null) {
+                            isIgnoringBatteryOptimizations = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+                        }
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isIgnoringBatteryOptimizations) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f) else AlertOrange.copy(alpha = 0.12f)
+                ),
+                shape = RoundedCornerShape(16.dp),
+                border = if (!isIgnoringBatteryOptimizations) androidx.compose.foundation.BorderStroke(1.dp, AlertOrange.copy(alpha = 0.5f)) else null
+            ) {
+                Row(
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .background(if (isIgnoringBatteryOptimizations) EmeraldNeon.copy(alpha = 0.1f) else AlertOrange.copy(alpha = 0.1f), CircleShape)
+                                .padding(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isIgnoringBatteryOptimizations) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryAlert,
+                                contentDescription = "Battery Optimization",
+                                tint = if (isIgnoringBatteryOptimizations) EmeraldNeon else AlertOrange,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                text = "Background Persistence (Battery Whitelist)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isIgnoringBatteryOptimizations) "UNRESTRICTED BACKGROUND ACTIVE • System battery saver will not kill SentinelX daemon when the phone is locked." else "Recommended • Disable battery optimizations to prevent Android OEM task-killers from freezing the remote lock receiver.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                    }
+
+                    if (!isIgnoringBatteryOptimizations) {
+                        Button(
+                            onClick = {
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                    try {
+                                        val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (e: Exception) {
+                                        val fallback = Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(fallback)
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AlertOrange, contentColor = Color.Black),
+                            modifier = Modifier.testTag("request_battery_opt_button")
+                        ) {
+                            Text("Disable", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "Battery Whitelisted",
+                            tint = EmeraldNeon,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------
         // MANAGED AGENT CONNECTION: LINK TO ADMIN CONSOLE
         // -------------------------------------------------------------
         item {
-            val isDeviceManaged by viewModel.isDeviceManaged.collectAsState()
-            val adminPairingCode by viewModel.adminPairingCode.collectAsState()
+            val isDeviceManaged by viewModel.isDeviceManaged.collectAsStateWithLifecycle()
+            val adminPairingCode by viewModel.adminPairingCode.collectAsStateWithLifecycle()
             val context = LocalContext.current
             var pairingInput by remember { mutableStateOf("") }
 
@@ -629,17 +947,23 @@ fun DashboardScreen(
                     }
 
                     if (!isDeviceManaged) {
-                        Text(
-                            text = "To enroll this device under remote administration, enter the Pairing Token generated by the authorized Admin phone console below.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Cloud Enrollment via One-Time Token / QR:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = EmeraldNeon)
+                                Text("1. On the Admin Console, open Admin Dashboard -> 'Pair / Enroll Device' to mint a signed one-time Cloud Functions enrollment token.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                                Text("2. Scan the QR code or paste the enrollment token below to bind this device with an isolated DEVICE token & ECDSA P-256 verification key.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                            }
+                        }
 
                         OutlinedTextField(
                             value = pairingInput,
-                            onValueChange = { pairingInput = it.uppercase() },
-                            label = { Text("6-Digit Peer Pairing OTP") },
-                            placeholder = { Text("e.g. XF92AL or STX-PAIR") },
+                            onValueChange = { pairingInput = it.trim() },
+                            label = { Text("Cloud Enrollment Token or sentinelx:// URI") },
+                            placeholder = { Text("Paste one-time enrollment token") },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = EmeraldNeon,
@@ -670,7 +994,7 @@ fun DashboardScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(44.dp)
+                                .height(48.dp)
                                 .testTag("request_enrollment_btn")
                         ) {
                             Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -700,7 +1024,7 @@ fun DashboardScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp)
+                                    .height(48.dp)
                                     .testTag("unlink_agent_btn")
                             ) {
                                 Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -820,7 +1144,7 @@ fun DashboardScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(44.dp)
+                                .height(48.dp)
                                 .testTag("dashboard_test_lock_btn")
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -912,19 +1236,38 @@ fun DashboardScreen(
                     text = "Enrolled Devices (${devices.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
                 )
 
-                OutlinedButton(
-                    onClick = { showEnrollDialog = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = EmeraldNeon),
-                    modifier = Modifier.testTag("enroll_new_device_btn")
-                ) {
-                    Icon(Icons.Filled.AddLink, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Enroll Device", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            viewModel.pruneStaleAndSimulatedDevices { count ->
+                                Toast.makeText(context, if (count > 0) "Pruned $count stale/simulated device(s)" else "Fleet list clean. No stale devices found.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.testTag("prune_stale_devices_btn")
+                    ) {
+                        Icon(
+                            Icons.Filled.DeleteSweep,
+                            contentDescription = "Clean Stale Devices",
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showEnrollDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = EmeraldNeon),
+                        modifier = Modifier.testTag("enroll_new_device_btn")
+                    ) {
+                        Icon(Icons.Filled.AddLink, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Enroll Device", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -934,6 +1277,7 @@ fun DashboardScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -948,8 +1292,8 @@ fun DashboardScreen(
                         ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
-                            .height(110.dp)
+                            .width(160.dp)
+                            .height(118.dp)
                             .border(if (isSelected) 2.dp else 1.dp, borderColor.copy(alpha = borderAlpha), RoundedCornerShape(12.dp))
                             .clickable { selectedDevice = device }
                             .testTag("device_card_${device.id}")
@@ -986,9 +1330,306 @@ fun DashboardScreen(
                                     maxLines = 1
                                 )
                                 Text(
+                                    text = if (device.id.length > 14) "${device.id.take(6)}...${device.id.takeLast(4)}" else device.id,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+                                    maxLines = 1
+                                )
+                                Text(
                                     text = if (device.isOnline) "Online" else "Offline",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (device.isOnline) EmeraldNeon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fleet Real-Time GPS Tracking Dashboard Map (Google Maps SDK)
+        item {
+            var dashboardMapType by remember { mutableStateOf("Satellite") }
+            val mapScope = rememberCoroutineScope()
+            val initialDev = selectedDevice ?: devices.firstOrNull { it.latitude != null && it.longitude != null }
+            val initLat = initialDev?.latitude
+            val initLng = initialDev?.longitude
+            val hasGpsFix = initLat != null && initLng != null
+            val dashboardCameraPosition = rememberCameraPositionState {
+                if (initLat != null && initLng != null) {
+                    position = CameraPosition.fromLatLngZoom(
+                        LatLng(initLat, initLng),
+                        14f
+                    )
+                }
+            }
+
+            LaunchedEffect(selectedDevice?.id, selectedDevice?.latitude, selectedDevice?.longitude) {
+                val lat = selectedDevice?.latitude
+                val lng = selectedDevice?.longitude
+                if (lat != null && lng != null) {
+                    dashboardCameraPosition.animate(
+                        CameraUpdateFactory.newLatLngZoom(
+                            LatLng(lat, lng),
+                            15f
+                        )
+                    )
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                    .testTag("dashboard_google_maps_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    // Header Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f), CircleShape)
+                                    .padding(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Map,
+                                    contentDescription = "Google Maps SDK",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "Fleet Real-Time GPS Telemetry",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Google Maps SDK • ${devices.size} Device(s) Tracked",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = EmeraldNeon,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        // Map type toggle chips
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf("Satellite", "Normal", "Terrain").forEach { type ->
+                                val isSel = dashboardMapType == type
+                                Surface(
+                                    color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { dashboardMapType = type }
+                                ) {
+                                    Text(
+                                        text = type.uppercase(),
+                                        color = if (isSel) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Embedded GoogleMap container
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f), RoundedCornerShape(12.dp))
+                    ) {
+                        if (!hasGpsFix) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = Icons.Filled.LocationOff,
+                                        contentDescription = "Location unavailable",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "No location data available",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        } else {
+                            val mapProperties = remember(dashboardMapType) {
+                                MapProperties(
+                                    mapType = when (dashboardMapType) {
+                                        "Satellite" -> MapType.SATELLITE
+                                        "Terrain" -> MapType.TERRAIN
+                                        else -> MapType.NORMAL
+                                    }
+                                )
+                            }
+                            val mapUiSettings = remember {
+                                MapUiSettings(
+                                    zoomControlsEnabled = false,
+                                    compassEnabled = true,
+                                    myLocationButtonEnabled = false,
+                                    mapToolbarEnabled = false
+                                )
+                            }
+                            GoogleMap(
+                                modifier = Modifier.fillMaxSize(),
+                                cameraPositionState = dashboardCameraPosition,
+                                properties = mapProperties,
+                                uiSettings = mapUiSettings
+                            ) {
+                                // Accuracy radius circle for active device
+                                selectedDevice?.let { dev ->
+                                    val lat = dev.latitude
+                                    val lng = dev.longitude
+                                    if (lat != null && lng != null) {
+                                        MapCircle(
+                                            center = LatLng(lat, lng),
+                                            radius = (dev.locationAccuracyMeters.toDouble()).coerceAtLeast(20.0),
+                                            fillColor = Color(0xFF4285F4).copy(alpha = 0.2f),
+                                            strokeColor = Color(0xFF4285F4),
+                                            strokeWidth = 2f
+                                        )
+                                    }
+                                }
+
+                                // Marker for each device in fleet
+                                devices.forEach { dev ->
+                                    val devLat = dev.latitude
+                                    val devLng = dev.longitude
+                                    if (devLat != null && devLng != null) {
+                                        key(dev.id) {
+                                            Marker(
+                                                state = rememberUpdatedMarkerState(position = LatLng(devLat, devLng)),
+                                                title = "${dev.name} [${if (dev.isOnline) "Online" else "Offline"}]",
+                                                snippet = "Lat: ${"%.5f".format(devLat)}, Lng: ${"%.5f".format(devLng)} • ${if (dev.batteryPercentage >= 0) "${dev.batteryPercentage}% Batt" else "Batt N/A"}",
+                                                onClick = {
+                                                    selectedDevice = dev
+                                                    false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Floating map quick controls (Zoom in, Zoom out, Center selected)
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FloatingActionButton(
+                                    onClick = {
+                                        selectedDevice?.let { dev ->
+                                            val lat = dev.latitude
+                                            val lng = dev.longitude
+                                            if (lat != null && lng != null) {
+                                                mapScope.launch {
+                                                    dashboardCameraPosition.animate(
+                                                        CameraUpdateFactory.newLatLngZoom(LatLng(lat, lng), 15f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.8f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = CircleShape
+                                ) {
+                                    Icon(Icons.Filled.MyLocation, contentDescription = "Center Selected", modifier = Modifier.size(18.dp))
+                                }
+                                FloatingActionButton(
+                                    onClick = {
+                                        mapScope.launch { dashboardCameraPosition.animate(CameraUpdateFactory.zoomIn()) }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.8f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Filled.Add, contentDescription = "Zoom In", modifier = Modifier.size(18.dp))
+                                }
+                                FloatingActionButton(
+                                    onClick = {
+                                        mapScope.launch { dashboardCameraPosition.animate(CameraUpdateFactory.zoomOut()) }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.8f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Filled.Remove, contentDescription = "Zoom Out", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Real-Time GPS Coordinates telemetry readouts
+                    selectedDevice?.let { dev ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.background, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = "TARGET: ${dev.name.uppercase()}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = if (dev.isOnline) EmeraldNeon else Color.LightGray
+                                )
+                                Text(
+                                    text = "LAT: ${dev.latitude?.let { "%.6f".format(it) } ?: "N/A"}  LNG: ${dev.longitude?.let { "%.6f".format(it) } ?: "N/A"}",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = if (dev.locationAccuracyMeters >= 0f) "ACCURACY: ±${dev.locationAccuracyMeters.toInt()}m" else "ACCURACY: UNAVAILABLE",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (dev.isOnline) "LIVE TELEMETRY" else "LAST KNOWN FIX",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (dev.isOnline) EmeraldNeon else AlertOrange
                                 )
                             }
                         }
@@ -1037,13 +1678,15 @@ fun DashboardScreen(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         // Grid of details
+                        val lastContactFmt = remember { SimpleDateFormat("HH:mm:ss (MMM dd)", Locale.getDefault()) }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DetailRow(label = "Hardware Identity (ID)", value = device.id)
                             DetailRow(label = "Manufacturer", value = device.manufacturer)
                             DetailRow(label = "Model Code", value = device.model)
                             DetailRow(label = "OS Version", value = device.androidVersion)
                             DetailRow(label = "Security Patch", value = device.securityPatch, isWarn = device.securityPatch.startsWith("2024"))
                             DetailRow(label = "Network Status", value = device.networkStatus)
-                            DetailRow(label = "Last Contact", value = SimpleDateFormat("HH:mm:ss (MMM dd)", Locale.getDefault()).format(Date(device.lastActiveTime)))
+                            DetailRow(label = "Last Contact", value = lastContactFmt.format(Date(device.lastActiveTime)))
                         }
 
                         Spacer(modifier = Modifier.height(16.dp))
@@ -1067,32 +1710,33 @@ fun DashboardScreen(
                             HardwareGauge(
                                 modifier = Modifier.weight(1f),
                                 title = "Storage",
-                                total = "${device.storageTotalGb} GB",
-                                used = "${device.storageUsedGb} GB",
-                                pct = (device.storageUsedGb / device.storageTotalGb).toFloat()
+                                total = if (device.storageTotalGb > 0.0) "${device.storageTotalGb} GB" else "UNAVAILABLE",
+                                used = if (device.storageUsedGb >= 0.0) "${device.storageUsedGb} GB" else "N/A",
+                                pct = if (device.storageTotalGb > 0.0 && device.storageUsedGb >= 0.0) (device.storageUsedGb / device.storageTotalGb).toFloat().coerceIn(0f, 1f) else 0f
                             )
 
                             // RAM gauge
                             HardwareGauge(
                                 modifier = Modifier.weight(1f),
                                 title = "RAM",
-                                total = "${device.ramTotalGb} GB",
-                                used = "${device.ramUsedGb} GB",
-                                pct = (device.ramUsedGb / device.ramTotalGb).toFloat()
+                                total = if (device.ramTotalGb > 0.0) "${device.ramTotalGb} GB" else "UNAVAILABLE",
+                                used = if (device.ramUsedGb >= 0.0) "${device.ramUsedGb} GB" else "N/A",
+                                pct = if (device.ramTotalGb > 0.0 && device.ramUsedGb >= 0.0) (device.ramUsedGb / device.ramTotalGb).toFloat().coerceIn(0f, 1f) else 0f
                             )
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
 
                         // Battery gauge
-                        val batteryPct = device.batteryPercentage / 100f
+                        val hasBattery = device.batteryPercentage >= 0
+                        val batteryPct = if (hasBattery) (device.batteryPercentage / 100f).coerceIn(0f, 1f) else 0f
                         HardwareGauge(
                             modifier = Modifier.fillMaxWidth(),
                             title = "Battery Status",
-                            total = if (device.isCharging) "Charging" else "Discharging",
-                            used = "${device.batteryPercentage}%",
+                            total = if (!hasBattery) "UNAVAILABLE" else if (device.isCharging) "Charging" else "Discharging",
+                            used = if (hasBattery) "${device.batteryPercentage}%" else "UNAVAILABLE",
                             pct = batteryPct,
-                            barColor = if (device.batteryPercentage < 20) MaterialTheme.colorScheme.error else EmeraldNeon
+                            barColor = if (hasBattery && device.batteryPercentage < 20) MaterialTheme.colorScheme.error else EmeraldNeon
                         )
                     }
                 }
@@ -1100,7 +1744,12 @@ fun DashboardScreen(
 
         // Remote Management Diagnostic Information Helper Card
         item {
-            val report = diagnosticReport ?: viewModel.refreshDiagnostics()
+            LaunchedEffect(Unit) {
+                if (diagnosticReport == null) {
+                    viewModel.refreshDiagnostics()
+                }
+            }
+            val report = diagnosticReport
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(16.dp),
@@ -1117,7 +1766,8 @@ fun DashboardScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -1160,40 +1810,53 @@ fun DashboardScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DetailRow(
-                            label = "Device Model",
-                            value = "${report.manufacturer} ${report.model} (${report.board})"
-                        )
-                        DetailRow(
-                            label = "Battery Level",
-                            value = "${report.batteryLevelPercentage}% • ${report.batteryStatus} (${report.powerSource})"
-                        )
-                        DetailRow(
-                            label = "Android Version",
-                            value = "Android ${report.androidVersion} (API ${report.sdkInt})"
-                        )
-                        DetailRow(
-                            label = "Security Patch",
-                            value = report.securityPatch,
-                            isWarn = report.securityPatch.startsWith("2024")
-                        )
-                        DetailRow(
-                            label = "RAM Utilization",
-                            value = "${report.usedRamGb} GB / ${report.totalRamGb} GB"
-                        )
-                        DetailRow(
-                            label = "Storage Utilization",
-                            value = "${report.usedStorageGb} GB / ${report.totalStorageGb} GB"
-                        )
-                        DetailRow(
-                            label = "Network Status",
-                            value = report.networkStatus
-                        )
-                        DetailRow(
-                            label = "System Uptime",
-                            value = report.uptimeFormatted
-                        )
+                    if (report == null) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = EmeraldNeon)
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DetailRow(
+                                label = "Hardware Node ID",
+                                value = viewModel.localDeviceId
+                            )
+                            DetailRow(
+                                label = "Device Model",
+                                value = "${report.manufacturer} ${report.model} (${report.board})"
+                            )
+                            DetailRow(
+                                label = "Battery Level",
+                                value = "${report.batteryLevelPercentage}% • ${report.batteryStatus} (${report.powerSource})"
+                            )
+                            DetailRow(
+                                label = "Android Version",
+                                value = "Android ${report.androidVersion} (API ${report.sdkInt})"
+                            )
+                            DetailRow(
+                                label = "Security Patch",
+                                value = report.securityPatch,
+                                isWarn = report.securityPatch.startsWith("2024")
+                            )
+                            DetailRow(
+                                label = "RAM Utilization",
+                                value = "${report.usedRamGb} GB / ${report.totalRamGb} GB"
+                            )
+                            DetailRow(
+                                label = "Storage Utilization",
+                                value = "${report.usedStorageGb} GB / ${report.totalStorageGb} GB"
+                            )
+                            DetailRow(
+                                label = "Network Status",
+                                value = report.networkStatus
+                            )
+                            DetailRow(
+                                label = "System Uptime",
+                                value = report.uptimeFormatted
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -1214,7 +1877,7 @@ fun DashboardScreen(
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Export Remote Payload", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Diagnostics & Trace Console", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -1270,9 +1933,18 @@ fun DashboardScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        // Query list of applications
-                        val rawAppList = remember(device.id) { viewModel.getLocalInstalledApplications() }
-                        val filteredAppList = rawAppList.filter { it.name.contains(searchQuery, ignoreCase = true) || it.packageName.contains(searchQuery, ignoreCase = true) }
+                        // Query list of applications on IO dispatcher to prevent main-thread hitching
+                        val rawAppList by produceState<List<com.example.data.AppInfo>>(
+                            initialValue = emptyList(),
+                            device.id
+                        ) {
+                            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                viewModel.getLocalInstalledApplications()
+                            }
+                        }
+                        val filteredAppList = remember(rawAppList, searchQuery) {
+                            rawAppList.filter { it.name.contains(searchQuery, ignoreCase = true) || it.packageName.contains(searchQuery, ignoreCase = true) }
+                        }
 
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (filteredAppList.isEmpty()) {
@@ -1323,14 +1995,17 @@ fun DashboardScreen(
     // ENROLL NEW CONNECTED DEVICE DIALOG
     if (showEnrollDialog) {
         var enrollTab by remember { mutableStateOf(0) } // 0: Show My QR, 1: Scan Remote QR, 2: Manual Entry
-        var remoteTokenInput by remember { mutableStateOf("STX-PAIR-84F29A") }
+        var remoteTokenInput by remember { mutableStateOf("") }
+        var enrollDialogStatus by remember { mutableStateOf<String?>(null) }
+        val activeQrUri by viewModel.activeEnrollmentQrUri.collectAsStateWithLifecycle()
+        val isCloudBusy by viewModel.isCloudBusy.collectAsStateWithLifecycle()
 
         AlertDialog(
             onDismissRequest = { showEnrollDialog = false },
             icon = { Icon(Icons.Filled.QrCodeScanner, contentDescription = null, tint = EmeraldNeon) },
             title = {
                 Text(
-                    text = "Re-Enroll / Connect to Admin",
+                    text = "Cloud Device Enrollment & Pairing",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1339,7 +2014,7 @@ fun DashboardScreen(
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 ) {
                     // 3-Way Mode Selector
                     ScrollableTabRow(
@@ -1374,56 +2049,81 @@ fun DashboardScreen(
 
                     when (enrollTab) {
                         0 -> {
-                            // MODE 1: SHOW MY QR CODE (For Phone B to Scan)
-                            val currentCode by viewModel.adminPairingCode.collectAsState()
-                            val displayCode = if (currentCode.isBlank()) viewModel.generateNewPairingCode() else currentCode
+                            // MODE 1: SHOW MY QR CODE (Minted by backend createEnrollmentToken)
+                            val currentCode by viewModel.adminPairingCode.collectAsStateWithLifecycle()
+                            LaunchedEffect(enrollTab) {
+                                if (enrollTab == 0 && currentCode.isBlank()) {
+                                    viewModel.requestCloudEnrollmentToken { ok, _, msg ->
+                                        if (!ok) enrollDialogStatus = msg
+                                    }
+                                }
+                            }
+                            val displayCode = currentCode.ifBlank { if (isCloudBusy) "REQUESTING..." else "NOT_MINTED" }
                             val agentId = viewModel.localDeviceId
 
                             Text(
-                                text = "Show this QR code on Phone A. Open SentinelX on Phone B, select 'Scan Remote QR', and point its camera here.",
+                                text = "Mint a cryptographically random backend token for the managed device to scan via '2. Scan Remote QR'.",
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                             )
 
-                            Box(
-                                modifier = Modifier
-                                    .size(150.dp)
-                                    .background(Color.White, RoundedCornerShape(12.dp))
-                                    .border(2.dp, EmeraldNeon, RoundedCornerShape(12.dp))
-                                    .padding(10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                QRCodeDisplay(
-                                    contentString = "sentinelx://enroll?agent_id=$agentId&token=$displayCode",
-                                    modifier = Modifier.fillMaxSize()
-                                )
+                            if (currentCode.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(150.dp)
+                                        .background(Color.White, RoundedCornerShape(12.dp))
+                                        .border(2.dp, EmeraldNeon, RoundedCornerShape(12.dp))
+                                        .padding(10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    QRCodeDisplay(
+                                        contentString = activeQrUri.ifBlank { "sentinelx://enroll?agent_id=$agentId&token=$currentCode" },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
                             }
 
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = "Agent ID: $agentId",
+                                    text = "Admin Node: $agentId",
                                     fontSize = 10.sp,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
                                 )
                                 Text(
-                                    text = "Pairing Token: $displayCode",
+                                    text = "Enrollment Token: $displayCode",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                    color = EmeraldNeon
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (currentCode.isNotBlank()) EmeraldNeon else AlertOrange
                                 )
+                                if (!enrollDialogStatus.isNullOrBlank()) {
+                                    Text(
+                                        text = enrollDialogStatus ?: "",
+                                        fontSize = 10.sp,
+                                        color = AlertOrange,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
-                                TextButton(onClick = { viewModel.generateNewPairingCode() }) {
-                                    Text("Regenerate Token", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                                TextButton(
+                                    enabled = !isCloudBusy,
+                                    onClick = {
+                                        viewModel.requestCloudEnrollmentToken { ok, _, msg ->
+                                            enrollDialogStatus = if (ok) null else msg
+                                        }
+                                    }
+                                ) {
+                                    Text("Mint Backend Token", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
                                 }
                             }
                         }
                         1 -> {
-                            // MODE 2: SCAN REMOTE QR CODE (From Phone B)
+                            // MODE 2: SCAN REMOTE QR CODE OR REDEEM TOKEN
                             Text(
-                                text = "Camera Viewfinder: Point camera at target QR code or tap frame to auto-capture pairing code.",
+                                text = "Point camera at the Admin Console QR code or paste the enrollment token below to redeem via Cloud Functions:",
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
@@ -1438,17 +2138,22 @@ fun DashboardScreen(
                             OutlinedTextField(
                                 value = remoteTokenInput,
                                 onValueChange = { remoteTokenInput = it },
-                                label = { Text("Scanned Pairing Token") },
+                                label = { Text("Enrollment Token or QR URI") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("scanned_token_input")
                             )
 
                             Button(
+                                enabled = !isCloudBusy && remoteTokenInput.trim().length >= 6,
                                 onClick = {
-                                    val token = remoteTokenInput.ifBlank { "STX-PAIR-84F29A" }
-                                    val newId = viewModel.enrollNewDevice("Paired Mobile Phone B", "Galaxy S24 Ultra", "Samsung")
-                                    Toast.makeText(context, "Device successfully paired with token: $token", Toast.LENGTH_SHORT).show()
-                                    showEnrollDialog = false
+                                    viewModel.linkDeviceToAdmin(remoteTokenInput) { success, msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        if (success) {
+                                            showEnrollDialog = false
+                                        } else {
+                                            enrollDialogStatus = msg
+                                        }
+                                    }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldNeon, contentColor = Color.Black),
                                 shape = RoundedCornerShape(8.dp),
@@ -1458,7 +2163,11 @@ fun DashboardScreen(
                             ) {
                                 Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Pair & Enroll Discovered Phone B", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text(
+                                    if (isCloudBusy) "Redeeming Token..." else "Redeem Token & Bind Device",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
                             }
                         }
                         2 -> {
@@ -1525,8 +2234,8 @@ fun DashboardScreen(
     }
 
     // UNENROLL DEVICE CONFIRMATION DIALOG
-    if (showUnenrollConfirmDialog && selectedDevice != null) {
-        val target = selectedDevice!!
+    if (showUnenrollConfirmDialog) {
+        selectedDevice?.let { target ->
         AlertDialog(
             onDismissRequest = { showUnenrollConfirmDialog = false },
             icon = { Icon(Icons.Filled.LinkOff, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
@@ -1563,75 +2272,14 @@ fun DashboardScreen(
                 }
             }
         )
+        }
     }
 
-    // Diagnostic Payload Dialog
+    // Diagnostic & Tracing Console Dialog
     if (showDiagnosticDialog) {
-        val report = diagnosticReport ?: viewModel.refreshDiagnostics()
-        val jsonPayload = remember(report) { DeviceDiagnosticHelper.exportAsJson(report) }
-        val summaryText = remember(report) { DeviceDiagnosticHelper.formatSummaryText(report) }
-        var isJsonMode by remember { mutableStateOf(true) }
-
-        AlertDialog(
-            onDismissRequest = { showDiagnosticDialog = false },
-            icon = { Icon(Icons.Filled.Analytics, contentDescription = null, tint = EmeraldNeon) },
-            title = {
-                Text(
-                    text = "Remote Diagnostic Report",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (isJsonMode) "Format: JSON Payload" else "Format: Plain Text Summary",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                        )
-                        TextButton(onClick = { isJsonMode = !isJsonMode }) {
-                            Text(if (isJsonMode) "Switch to Text" else "Switch to JSON", fontSize = 11.sp)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(220.dp)
-                            .background(Color.Black, RoundedCornerShape(8.dp))
-                            .border(1.dp, EmeraldNeon.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    ) {
-                        LazyColumn {
-                            item {
-                                Text(
-                                    text = if (isJsonMode) jsonPayload else summaryText,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    color = EmeraldNeon
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showDiagnosticDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldNeon, contentColor = Color.Black),
-                    modifier = Modifier.testTag("close_diagnostic_dialog_btn")
-                ) {
-                    Text("Close", fontWeight = FontWeight.Bold)
-                }
-            }
+        com.example.ui.components.SentinelDiagnosticsDialog(
+            viewModel = viewModel,
+            onDismissRequest = { showDiagnosticDialog = false }
         )
     }
 }
@@ -1750,12 +2398,6 @@ fun CameraXScannerView(
             hasCameraPermission = granted
         }
     )
-
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
-            launcher.launch(Manifest.permission.CAMERA)
-        }
-    }
 
     Box(
         modifier = modifier

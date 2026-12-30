@@ -60,7 +60,11 @@ class ManageSpaceActivity : AppCompatActivity() {
     private fun performWipe() {
         try {
             Toast.makeText(this, "Security Authentication Succeeded! Restructuring space...", Toast.LENGTH_LONG).show()
-            val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (activityManager == null) {
+                Toast.makeText(this, "Unable to access system storage manager.", Toast.LENGTH_LONG).show()
+                return
+            }
             activityManager.clearApplicationUserData()
         } catch (e: Exception) {
             Toast.makeText(this, "Error resetting application state: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
@@ -257,7 +261,7 @@ fun ManageSpaceScreen(
                 Text("Verify Passcode & Access", fontWeight = FontWeight.Bold)
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Trust badge info
             Surface(

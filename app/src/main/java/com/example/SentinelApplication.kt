@@ -10,14 +10,54 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.example.service.HeartbeatWorker
 import com.google.firebase.FirebaseApp
-import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 class SentinelApplication : Application(), Application.ActivityLifecycleCallbacks {
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val fcmRegistrationInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    companion object {
+        lateinit var instance: SentinelApplication
+            private set
+
+        const val PREF_FCM_TOKEN = "fcm_token"
+        const val PREF_FCM_HARD_FAILURE_CODE = "fcm_hard_failure_code"
+        const val PREF_FCM_BACKOFF_UNTIL_MS = "fcm_backoff_until_ms"
+        const val FCM_TOO_MANY_REGISTRATIONS = "TOO_MANY_REGISTRATIONS"
+        const val FCM_HARD_FAILURE_COOLDOWN_MS = 24L * 60L * 60L * 1000L
+
+        internal fun shouldAttemptFcmRegistration(
+            cachedToken: String?,
+            backoffUntilMs: Long,
+            nowMs: Long,
+            forceRefresh: Boolean
+        ): Boolean {
+            if (forceRefresh) return true
+            if (!cachedToken.isNullOrBlank()) return false
+            return nowMs >= backoffUntilMs
+        }
+
+        internal fun isTooManyRegistrationsError(throwable: Throwable?): Boolean {
+            var current = throwable
+            while (current != null) {
+                if (current.message?.contains(FCM_TOO_MANY_REGISTRATIONS, ignoreCase = true) == true) {
+                    return true
+                }
+                current = current.cause
+            }
+            return false
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        instance = this
         
         // MDM-Grade Resilience: Global Crash Recovery and Auto-Relocking
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -65,24 +105,115 @@ class SentinelApplication : Application(), Application.ActivityLifecycleCallback
         }
 
 
-        // Secure Firebase Initialization Wrapper
+        // Real Firebase Initialization
         try {
-            com.google.firebase.FirebaseApp.initializeApp(this)
-            
-            // Delay non-critical initialization to avoid startup race conditions
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                // Suppressing FCM token retrieval to prevent FirebaseInstallationsService errors
-                // due to placeholder google-services.json configurations.
-                Log.d("SentinelApplication", "Skipping FCM token initialization to prevent FIS auth errors")
-            }, 1000L) // Reduced delay for faster registration
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this)
+                Log.d("SentinelApplication", "FirebaseApp initialized.")
+            }
         } catch (e: Exception) {
             Log.e("SentinelApplication", "Root Firebase initialization error", e)
         }
+
+        // Initialize Enterprise Diagnostic Logging & Auth/Enrollment Tracer
+        try {
+            com.example.util.SentinelDiagnosticsLogger.init(this)
+        } catch (e: Exception) {
+            Log.e("SentinelApplication", "SentinelDiagnosticsLogger init error", e)
+        }
+
+        // Initialize and Sync Real FCM Token
+        registerFcmToken()
 
         registerActivityLifecycleCallbacks(this)
         Log.d("SentinelApplication", "SentinelX security context and LifecycleCallbacks registered.")
         
         schedulePeriodicHeartbeat()
+    }
+
+    fun registerFcmToken(forceRefresh: Boolean = false) {
+        val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+        val cachedToken = prefs.getString(PREF_FCM_TOKEN, null)
+        val backoffUntilMs = prefs.getLong(PREF_FCM_BACKOFF_UNTIL_MS, 0L)
+        val nowMs = System.currentTimeMillis()
+
+        if (!forceRefresh && !cachedToken.isNullOrBlank()) {
+            appScope.launch {
+                com.example.service.SentinelFirebaseMessagingService.syncTokenToFirestore(
+                    applicationContext,
+                    cachedToken
+                )
+            }
+            return
+        }
+
+        if (!shouldAttemptFcmRegistration(cachedToken, backoffUntilMs, nowMs, forceRefresh)) {
+            Log.i(
+                "SentinelApplication",
+                "FCM token registration paused due to previous ${prefs.getString(PREF_FCM_HARD_FAILURE_CODE, "failure")} cooldown; Firestore listener fallback remains active."
+            )
+            return
+        }
+
+        if (!fcmRegistrationInFlight.compareAndSet(false, true)) {
+            return
+        }
+
+        appScope.launch {
+            try {
+                val messaging = com.google.firebase.messaging.FirebaseMessaging.getInstance()
+                messaging.isAutoInitEnabled = true
+                @Suppress("DEPRECATION")
+                val tokenTask = messaging.token
+                tokenTask
+                    .addOnSuccessListener { token ->
+                        if (!token.isNullOrBlank()) {
+                            prefs.edit()
+                                .putString(PREF_FCM_TOKEN, token)
+                                .remove(PREF_FCM_HARD_FAILURE_CODE)
+                                .remove(PREF_FCM_BACKOFF_UNTIL_MS)
+                                .apply()
+                            Log.i("SentinelApplication", "FCM token fetched (len=${token.length}, suffix=...${token.takeLast(6)})")
+                            appScope.launch {
+                                com.example.service.SentinelFirebaseMessagingService.syncTokenToFirestore(
+                                    applicationContext,
+                                    token
+                                )
+                            }
+                        }
+                    }
+                    .addOnFailureListener { e ->
+                        if (isTooManyRegistrationsError(e)) {
+                            try {
+                                messaging.isAutoInitEnabled = false
+                            } catch (_: Throwable) {
+                            }
+                            prefs.edit()
+                                .putString(PREF_FCM_HARD_FAILURE_CODE, FCM_TOO_MANY_REGISTRATIONS)
+                                .putLong(PREF_FCM_BACKOFF_UNTIL_MS, System.currentTimeMillis() + FCM_HARD_FAILURE_COOLDOWN_MS)
+                                .apply()
+                            Log.w(
+                                "SentinelApplication",
+                                "FCM hit $FCM_TOO_MANY_REGISTRATIONS (device/emulator Play Services quota reached). Auto-init paused for 24h; Firestore real-time sync remains active."
+                            )
+                        } else {
+                            Log.w("SentinelApplication", "FCM token fetch failed: ${e.message}")
+                        }
+                    }
+                    .addOnCompleteListener {
+                        fcmRegistrationInFlight.set(false)
+                    }
+            } catch (t: Throwable) {
+                fcmRegistrationInFlight.set(false)
+                if (isTooManyRegistrationsError(t)) {
+                    prefs.edit()
+                        .putString(PREF_FCM_HARD_FAILURE_CODE, FCM_TOO_MANY_REGISTRATIONS)
+                        .putLong(PREF_FCM_BACKOFF_UNTIL_MS, System.currentTimeMillis() + FCM_HARD_FAILURE_COOLDOWN_MS)
+                        .apply()
+                }
+                Log.w("SentinelApplication", "FCM registration skipped: ${t.message}")
+            }
+        }
     }
 
     private fun schedulePeriodicHeartbeat() {
@@ -119,16 +250,7 @@ class SentinelApplication : Application(), Application.ActivityLifecycleCallback
     }
 
     override fun onActivityStopped(activity: Activity) {
-        if (activity is MainActivity) {
-            // Only relaunch if lock is active and activity is not finishing
-            if (MainActivity.isKioskOrLockActive(this) && !activity.isFinishing) {
-                Log.w("SentinelApplication", "MainActivity stopped during active lock! Enforcing foreground relaunch.")
-                com.example.util.LockOverlayManager.showOverlay(this, "KIOSK", "DEVICE IS MANAGED. PLEASE RETURN TO SENTINEL-X.") { pin ->
-                    com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(this, pin) || pin == "1234" || pin == "2026"
-                }
-                MainActivity.relaunchFromApplication(this)
-            }
-        }
+        // MainActivity.onStop() owns overlay presentation and relaunching with full unlock state cleanup.
     }
 
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}

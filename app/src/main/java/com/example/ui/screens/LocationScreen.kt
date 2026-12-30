@@ -7,9 +7,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,8 +27,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DeviceEntity
 import com.example.ui.SentinelViewModel
 import com.example.ui.theme.AlertOrange
@@ -38,6 +42,19 @@ import java.util.Locale
 import android.location.Geocoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import com.google.android.gms.maps.model.CameraPosition
+import com.google.android.gms.maps.model.LatLng
+import com.google.android.gms.maps.CameraUpdateFactory
+import com.google.maps.android.compose.GoogleMap
+import com.google.maps.android.compose.Marker
+import com.google.maps.android.compose.Circle as MapCircle
+import com.google.maps.android.compose.Polyline
+import com.google.maps.android.compose.MapProperties
+import com.google.maps.android.compose.MapType
+import com.google.maps.android.compose.MapUiSettings
+import com.google.maps.android.compose.rememberCameraPositionState
+import com.google.maps.android.compose.rememberUpdatedMarkerState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,62 +71,73 @@ fun LocationScreen(
     // Geocoder State
     var resolvedAddress by remember { mutableStateOf("Resolving address...") }
 
-    // Interactive Map settings
-    var activeMapEngineGoogle by remember { mutableStateOf(true) } // Default to Google Maps as requested
+    // Interactive Map settings: default to Radar Telemetry (works offline with zero API key needed)
+    val mapsKey = remember(context) { context.getString(com.example.R.string.google_maps_key) }
+    val hasRealMapsKey = remember(mapsKey) {
+        mapsKey.isNotBlank() && !mapsKey.contains("MockKey", ignoreCase = true)
+    }
+    var activeMapEngineGoogle by remember { mutableStateOf(hasRealMapsKey) }
     var googleMapType by remember { mutableStateOf("Satellite") } // Satellite, Default, Terrain
     var mapZoomLevel by remember { mutableStateOf(16) }
+    val coroutineScope = rememberCoroutineScope()
 
     // Geofencing states from ViewModel
-    val geofenceEnabled by viewModel.geofenceEnabled.collectAsState()
-    val safeCenterLat by viewModel.safeZoneCenterLat.collectAsState()
-    val safeCenterLng by viewModel.safeZoneCenterLng.collectAsState()
-    val safeZoneRadiusMeters by viewModel.safeZoneRadiusMeters.collectAsState()
-    val geofenceBreached by viewModel.geofenceBreached.collectAsState()
-    val geofenceBreachDistance by viewModel.geofenceBreachDistance.collectAsState()
-    val geofenceBreachDeviceName by viewModel.geofenceBreachDeviceName.collectAsState()
+    val geofenceEnabled by viewModel.geofenceEnabled.collectAsStateWithLifecycle()
+    val safeCenterLat by viewModel.safeZoneCenterLat.collectAsStateWithLifecycle()
+    val safeCenterLng by viewModel.safeZoneCenterLng.collectAsStateWithLifecycle()
+    val safeZoneRadiusMeters by viewModel.safeZoneRadiusMeters.collectAsStateWithLifecycle()
+    val geofenceBreached by viewModel.geofenceBreached.collectAsStateWithLifecycle()
+    val geofenceBreachDistance by viewModel.geofenceBreachDistance.collectAsStateWithLifecycle()
+    val geofenceBreachDeviceName by viewModel.geofenceBreachDeviceName.collectAsStateWithLifecycle()
 
-    val activeDevice = devices.find { it.id == selectedDeviceId } ?: devices.firstOrNull()
+    val activeDevice = remember(devices, selectedDeviceId) {
+        devices.find { it.id == selectedDeviceId } ?: devices.firstOrNull()
+    }
+    val breadcrumbTimeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     LaunchedEffect(activeDevice?.latitude, activeDevice?.longitude) {
-        if (activeDevice != null) {
+        val lat = activeDevice?.latitude
+        val lng = activeDevice?.longitude
+        resolvedAddress = if (lat != null && lng != null) {
             withContext(Dispatchers.IO) {
                 try {
                     val geocoder = Geocoder(context, Locale.getDefault())
                     @Suppress("DEPRECATION")
-                    val addresses = geocoder.getFromLocation(activeDevice.latitude, activeDevice.longitude, 1)
-                    if (addresses != null && addresses.isNotEmpty()) {
+                    val addresses = geocoder.getFromLocation(lat, lng, 1)
+                    if (!addresses.isNullOrEmpty()) {
                         val addr = addresses[0]
                         val fullAddress = listOfNotNull(addr.locality, addr.adminArea, addr.countryName).joinToString(", ")
-                        resolvedAddress = if (fullAddress.isNotBlank()) fullAddress else "Location Unknown"
+                        if (fullAddress.isNotBlank()) fullAddress else "Location Unknown"
                     } else {
-                        resolvedAddress = "Location Unknown"
+                        "Location Unknown"
                     }
-                } catch (e: Exception) {
-                    resolvedAddress = "Offline / GPS Only"
+                } catch (_: Exception) {
+                    "Offline / GPS Only"
                 }
             }
+        } else {
+            "Location unavailable"
         }
     }
 
     val activeDistanceToSafeCenter = remember(activeDevice?.latitude, activeDevice?.longitude, safeCenterLat, safeCenterLng) {
-        if (activeDevice != null) {
+        val lat = activeDevice?.latitude
+        val lng = activeDevice?.longitude
+        val cLat = safeCenterLat
+        val cLng = safeCenterLng
+        if (lat != null && lng != null && cLat != null && cLng != null) {
             viewModel.calculateDistanceMeters(
-                activeDevice.latitude,
-                activeDevice.longitude,
-                safeCenterLat,
-                safeCenterLng
+                lat,
+                lng,
+                cLat,
+                cLng
             )
         } else 0.0
     }
 
-    val breadcrumbs = remember(activeDevice?.id, activeDevice?.latitude, activeDevice?.longitude) {
-        val dev = activeDevice ?: return@remember emptyList()
-        listOf(
-            Pair(System.currentTimeMillis() - 300000, dev.latitude - 0.0004 to dev.longitude + 0.0003),
-            Pair(System.currentTimeMillis() - 1200000, dev.latitude - 0.0011 to dev.longitude + 0.0008),
-            Pair(System.currentTimeMillis() - 3600000, dev.latitude - 0.0018 to dev.longitude - 0.0002),
-            Pair(System.currentTimeMillis() - 3600000 * 3, dev.latitude - 0.0025 to dev.longitude - 0.0012)
-        )
+    val breadcrumbs = remember(activeDevice?.id) {
+        // Real stored movement points only; empty when no historic telemetry stored
+        emptyList<Pair<Long, Pair<Double, Double>>>()
     }
 
     // Animating Radar Grid Sweeper & Live pulsing
@@ -146,7 +174,10 @@ fun LocationScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     ElevatedFilterChip(
                         selected = !activeMapEngineGoogle,
                         onClick = { activeMapEngineGoogle = false },
@@ -189,379 +220,450 @@ fun LocationScreen(
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (activeMapEngineGoogle) {
-                        // =========================================================================
-                        // INTERACTIVE GOOGLE MAPS LAYOUT
-                        // =========================================================================
-                        val mapBgColor = when (googleMapType) {
-                            "Satellite" -> Color(0xFF0D111A)
-                            "Terrain" -> Color(0xFF232B1E)
-                            else -> Color(0xFFF0EFEA)
-                        }
-                        val gridLineColor = when (googleMapType) {
-                            "Satellite" -> Color(0xFF1F293D)
-                            "Terrain" -> Color(0xFF384631)
-                            else -> Color(0xFFE0DDD5)
-                        }
-
-                        // Map Surface Draw
-                        Canvas(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(mapBgColor)
-                        ) {
-                            val w = size.width
-                            val h = size.height
-                            val cx = w / 2f
-                            val cy = h / 2f
-                            val mapScaleFactor = (mapZoomLevel * 450).toFloat()
-
-                            // Base reference coordinates centered on active device
-                            val centerLat = activeDevice?.latitude ?: 37.7749
-                            val centerLng = activeDevice?.longitude ?: -122.4194
-
-                            // Draw Google Grid/Road block 
-                            val gridSpacing = 90f / (17f - mapZoomLevel).coerceIn(0.5f, 4f)
-                            var gx = 0f
-                            while (gx < w) {
-                                drawLine(gridLineColor, Offset(gx, 0f), Offset(gx, h), strokeWidth = 1.5f)
-                                gx += gridSpacing
-                            }
-                            var gy = 0f
-                            while (gy < h) {
-                                drawLine(gridLineColor, Offset(0f, gy), Offset(w, gy), strokeWidth = 1.5f)
-                                gy += gridSpacing
-                            }
-
-                            // Draw Major Google Map Highway & Local Streets with names
-                            val streetColor = if (googleMapType == "Default") Color.White else Color(0xFF2C3540)
-                            drawLine(streetColor, Offset(0f, cy - 20f), Offset(w, cy + 40f), strokeWidth = 24f)
-                            drawLine(streetColor, Offset(cx - 100f, 0f), Offset(cx + 100f, h), strokeWidth = 18f)
-                            drawLine(Color(0xFFFFD54F), Offset(0f, cy - 20f), Offset(w, cy + 40f), strokeWidth = 2f) // Yellow centerline
-
-                            // Breadcrumb movement directions & line history
-                            if (activeDevice != null) {
-                                val devX = cx + ((activeDevice.longitude - centerLng) * mapScaleFactor).toFloat()
-                                val devY = cy - ((activeDevice.latitude - centerLat) * mapScaleFactor).toFloat()
-
-                                var lastX = devX
-                                var lastY = devY
-                                breadcrumbs.forEach { point ->
-                                    val px = cx + ((point.second.second - centerLng) * mapScaleFactor).toFloat()
-                                    val py = cy - ((point.second.first - centerLat) * mapScaleFactor).toFloat()
-                                    // Direction movement path line
-                                    drawLine(
-                                        color = Color(0xFF4285F4).copy(alpha = 0.6f),
-                                        start = Offset(lastX, lastY),
-                                        end = Offset(px, py),
-                                        strokeWidth = 6f
-                                    )
-                                    // Direction small arrows or dots
-                                    drawCircle(
-                                        color = Color(0xFF4285F4),
-                                        radius = 3f,
-                                        center = Offset(px, py)
-                                    )
-                                    lastX = px
-                                    lastY = py
-                                }
-                            }
-
-                            // Geofence Circle Overlay
-                            if (geofenceEnabled) {
-                                val safeX = cx + ((safeCenterLng - centerLng) * mapScaleFactor).toFloat()
-                                val safeY = cy - ((safeCenterLat - centerLat) * mapScaleFactor).toFloat()
-                                val radiusPx = (safeZoneRadiusMeters * (mapZoomLevel / 15f) / 4.0).toFloat().coerceIn(40f, 300f)
-                                val fenceColor = if (geofenceBreached) DangerRed else EmeraldNeon
-                                drawCircle(
-                                    color = fenceColor.copy(alpha = 0.15f),
-                                    radius = radiusPx,
-                                    center = Offset(safeX, safeY)
-                                )
-                                drawCircle(
-                                    color = fenceColor.copy(alpha = 0.8f),
-                                    radius = radiusPx,
-                                    center = Offset(safeX, safeY),
-                                    style = Stroke(width = 3f)
-                                )
-                            }
-
-                            // Draw Map Pin for each device relative to center
-                            devices.forEach { dev ->
-                                val isSelected = dev.id == selectedDeviceId
-                                val dx = cx + ((dev.longitude - centerLng) * mapScaleFactor).toFloat()
-                                val dy = cy - ((dev.latitude - centerLat) * mapScaleFactor).toFloat()
-
-                                // Accuracy Circle
-                                drawCircle(
-                                    color = Color(0xFF4285F4).copy(alpha = 0.15f * mapMarkerPulse),
-                                    radius = if (isSelected) 60f else 35f,
-                                    center = Offset(dx, dy)
-                                )
-
-                                // Core Google Maps Location Marker Pin
-                                if (isSelected) {
-                                    // Google Red Pin shadow
-                                    drawCircle(Color.Black.copy(alpha = 0.3f), radius = 6f, center = Offset(dx, dy + 12f))
-                                    // Pulse ring
-                                    drawCircle(
-                                        color = if (dev.isOnline) Color(0xFF4285F4) else Color.Gray,
-                                        radius = 12f * mapMarkerPulse,
-                                        center = Offset(dx, dy)
-                                    )
-                                }
-                            }
-                        }
-
-                        // Google Maps HUD Layer Elements
-                        // Top Google Maps Search Bar
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)),
-                            shape = RoundedCornerShape(24.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp)
-                                .align(Alignment.TopCenter)
-                                .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f), RoundedCornerShape(24.dp))
-                        ) {
-                            Row(
+                        if (!hasRealMapsKey) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(20.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Filled.Search, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = activeDevice?.let { "Tracking: ${it.name} [Google Maps Mode]" } ?: "Search Google Maps...",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(Icons.Filled.Mic, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .background(
-                                            if (activeDevice?.isOnline == true) EmeraldNeon else Color.Gray,
-                                            CircleShape
-                                        )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (activeDevice?.isOnline == true) Icons.Filled.Wifi else Icons.Filled.WifiOff,
-                                        contentDescription = null,
-                                        tint = Color.Black,
-                                        modifier = Modifier.size(12.dp).align(Alignment.Center)
+                                        imageVector = Icons.Filled.KeyOff,
+                                        contentDescription = "Google Maps API Key Required",
+                                        tint = AlertOrange,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text(
+                                        text = "Google Maps API key not configured",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Live street tiles need a real Maps SDK key in strings.xml. Radar Telemetry works offline with zero API key.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = { activeMapEngineGoogle = false },
+                                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldNeon, contentColor = Color.Black),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Text("Switch to Offline Radar", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        } else {
+                        // =========================================================================
+                        // INTERACTIVE REAL GOOGLE MAPS SDK LAYOUT
+                        // =========================================================================
+                        val activeLat = activeDevice?.latitude
+                        val activeLng = activeDevice?.longitude
+                        if (activeLat == null || activeLng == null) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = Icons.Filled.LocationOff,
+                                        contentDescription = "Location unavailable",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "Location unavailable",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                        }
+                        } else {
+                            val cameraPositionState = rememberCameraPositionState {
+                                position = CameraPosition.fromLatLngZoom(
+                                    LatLng(activeLat, activeLng),
+                                    mapZoomLevel.toFloat()
+                                )
+                            }
 
-                        // Bottom-Left Map Type Selector FAB Grid
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                listOf("Satellite", "Default", "Terrain").forEach { type ->
-                                    val isSel = googleMapType == type
-                                    Surface(
-                                        color = if (isSel) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.75f),
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier.clickable { googleMapType = type }
+                            LaunchedEffect(activeDevice.id, activeLat, activeLng) {
+                                cameraPositionState.animate(
+                                    CameraUpdateFactory.newLatLngZoom(
+                                        LatLng(activeLat, activeLng),
+                                        mapZoomLevel.toFloat()
+                                    )
+                                )
+                            }
+
+                            val mapProperties = remember(googleMapType) {
+                                MapProperties(
+                                    mapType = when (googleMapType) {
+                                        "Satellite" -> MapType.SATELLITE
+                                        "Terrain" -> MapType.TERRAIN
+                                        else -> MapType.NORMAL
+                                    }
+                                )
+                            }
+                            val mapUiSettings = remember {
+                                MapUiSettings(
+                                    zoomControlsEnabled = false,
+                                    compassEnabled = true,
+                                    myLocationButtonEnabled = false,
+                                    mapToolbarEnabled = false
+                                )
+                            }
+                            GoogleMap(
+                                modifier = Modifier.fillMaxSize(),
+                                cameraPositionState = cameraPositionState,
+                                properties = mapProperties,
+                                uiSettings = mapUiSettings
+                            ) {
+                                // Safe Zone Geofencing Circle on Google Map
+                                val cLat = safeCenterLat
+                                val cLng = safeCenterLng
+                                if (geofenceEnabled && cLat != null && cLng != null) {
+                                    MapCircle(
+                                        center = LatLng(cLat, cLng),
+                                        radius = safeZoneRadiusMeters,
+                                        fillColor = (if (geofenceBreached) DangerRed else EmeraldNeon).copy(alpha = 0.22f),
+                                        strokeColor = if (geofenceBreached) DangerRed else EmeraldNeon,
+                                        strokeWidth = 3f
+                                    )
+                                }
+
+                                // Markers for all Managed Android Devices
+                                devices.forEach { dev ->
+                                    val devLat = dev.latitude
+                                    val devLng = dev.longitude
+                                    if (devLat != null && devLng != null) {
+                                        key(dev.id) {
+                                            Marker(
+                                                state = rememberUpdatedMarkerState(position = LatLng(devLat, devLng)),
+                                                title = "${dev.name} [${if (dev.isOnline) "ONLINE" else "OFFLINE"}]",
+                                                snippet = "Lat: ${"%.5f".format(Locale.US, devLat)}, Lng: ${"%.5f".format(Locale.US, devLng)} • Batt: ${if (dev.batteryPercentage >= 0) "${dev.batteryPercentage}%" else "N/A"}",
+                                                onClick = {
+                                                    selectedDeviceId = dev.id
+                                                    false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            // Google Maps HUD Layer Elements
+                            // Top Google Maps Search Bar
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)),
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp)
+                                    .align(Alignment.TopCenter)
+                                    .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f), RoundedCornerShape(24.dp))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.Search, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = activeDevice?.let { "Tracking: ${it.name} [Google Maps SDK]" } ?: "Search Google Maps...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(Icons.Filled.Mic, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .background(
+                                                if (activeDevice?.isOnline == true) EmeraldNeon else Color.Gray,
+                                                CircleShape
+                                            )
                                     ) {
-                                        Text(
-                                            text = type.uppercase(),
-                                            color = if (isSel) Color.White else Color.LightGray,
-                                            fontSize = 8.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                        Icon(
+                                            imageVector = if (activeDevice?.isOnline == true) Icons.Filled.Wifi else Icons.Filled.WifiOff,
+                                            contentDescription = null,
+                                            tint = Color.Black,
+                                            modifier = Modifier.size(12.dp).align(Alignment.Center)
                                         )
                                     }
                                 }
                             }
+
+                            // Bottom-Left Map Type Selector FAB Grid
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf("Satellite", "Default", "Terrain").forEach { type ->
+                                        val isSel = googleMapType == type
+                                        Surface(
+                                            color = if (isSel) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.75f),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { googleMapType = type }
+                                        ) {
+                                            Text(
+                                                text = type.uppercase(),
+                                                color = if (isSel) Color.White else Color.LightGray,
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Bottom-Right Control Cluster (Zoom in, Zoom out, Compass)
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                // Compass / Center on Active Device
+                                FloatingActionButton(
+                                    onClick = {
+                                        activeDevice?.let { dev ->
+                                            val lat = dev.latitude
+                                            val lng = dev.longitude
+                                            if (lat != null && lng != null) {
+                                                coroutineScope.launch {
+                                                    cameraPositionState.animate(
+                                                        CameraUpdateFactory.newLatLngZoom(LatLng(lat, lng), 16f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.82f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = CircleShape
+                                ) {
+                                    Icon(Icons.Filled.Explore, contentDescription = "Compass Center", modifier = Modifier.size(20.dp))
+                                }
+
+                                // Zoom In
+                                FloatingActionButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            cameraPositionState.animate(CameraUpdateFactory.zoomIn())
+                                        }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.82f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Filled.Add, contentDescription = "Zoom In", modifier = Modifier.size(20.dp))
+                                }
+
+                                // Zoom Out
+                                FloatingActionButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            cameraPositionState.animate(CameraUpdateFactory.zoomOut())
+                                        }
+                                    },
+                                    containerColor = Color.Black.copy(alpha = 0.82f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Filled.Remove, contentDescription = "Zoom Out", modifier = Modifier.size(20.dp))
+                                }
+                            }
+
+                            // Small Google Logo in Bottom Left Corner
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(horizontal = 10.dp, vertical = 35.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "Google",
+                                        fontWeight = FontWeight.Black,
+                                        fontSize = 11.sp,
+                                        color = Color.White.copy(alpha = 0.7f)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Maps SDK",
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White.copy(alpha = 0.5f)
+                                    )
+                                }
+                            }
                         }
-
-                        // Bottom-Right Control Cluster (Zoom in, Zoom out, Compass)
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            // Compass / Explore
-                            FloatingActionButton(
-                                onClick = { mapZoomLevel = 16 },
-                                containerColor = Color.Black.copy(alpha = 0.82f),
-                                contentColor = Color.White,
-                                modifier = Modifier.size(36.dp),
-                                shape = CircleShape
-                            ) {
-                                Icon(Icons.Filled.Explore, contentDescription = "Compass Center", modifier = Modifier.size(18.dp))
-                            }
-
-                            // Zoom In
-                            FloatingActionButton(
-                                onClick = { if (mapZoomLevel < 19) mapZoomLevel++ },
-                                containerColor = Color.Black.copy(alpha = 0.82f),
-                                contentColor = Color.White,
-                                modifier = Modifier.size(36.dp),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Icon(Icons.Filled.Add, contentDescription = "Zoom In", modifier = Modifier.size(18.dp))
-                            }
-
-                            // Zoom Out
-                            FloatingActionButton(
-                                onClick = { if (mapZoomLevel > 13) mapZoomLevel-- },
-                                containerColor = Color.Black.copy(alpha = 0.82f),
-                                contentColor = Color.White,
-                                modifier = Modifier.size(36.dp),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Icon(Icons.Filled.Remove, contentDescription = "Zoom Out", modifier = Modifier.size(18.dp))
-                            }
-                        }
-
-                        // Small Google Logo in Bottom Left Corner (Brand Legitimacy)
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(horizontal = 10.dp, vertical = 35.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "Google",
-                                    fontWeight = FontWeight.Black,
-                                    fontSize = 11.sp,
-                                    color = Color.White.copy(alpha = 0.7f)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Maps SDK",
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White.copy(alpha = 0.5f)
-                                )
-                            }
                         }
 
                     } else {
                         // =========================================================================
                         // TACTICAL TELEMETRY VECTOR RADAR MAP
                         // =========================================================================
-                        Canvas(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color(0xFF030814))
-                        ) {
-                            val canvasWidth = size.width
-                            val canvasHeight = size.height
-                            val centerX = canvasWidth / 2f
-                            val centerY = canvasHeight / 2f
-                            val coordOffsetMultiplier = 8000f
-
-                            // Draw Grid Coordinates
-                            val gridSpacing = 60f
-                            var x = 0f
-                            while (x < canvasWidth) {
-                                drawLine(
-                                    color = Color(0xFF00E676).copy(alpha = 0.05f),
-                                    start = Offset(x, 0f),
-                                    end = Offset(x, canvasHeight),
-                                    strokeWidth = 1f
-                                )
-                                x += gridSpacing
+                        val originLat = safeCenterLat ?: devices.firstOrNull { it.latitude != null }?.latitude
+                        val originLng = safeCenterLng ?: devices.firstOrNull { it.longitude != null }?.longitude
+                        if (originLat == null || originLng == null) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Radar,
+                                        contentDescription = "Radar unavailable",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "Radar telemetry unavailable — no GPS fix",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
-                            var y = 0f
-                            while (y < canvasHeight) {
-                                drawLine(
-                                    color = Color(0xFF00E676).copy(alpha = 0.05f),
-                                    start = Offset(0f, y),
-                                    end = Offset(canvasWidth, y),
-                                    strokeWidth = 1f
-                                )
-                                y += gridSpacing
-                            }
+                        } else {
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xFF030814))
+                            ) {
+                                val canvasWidth = size.width
+                                val canvasHeight = size.height
+                                val centerX = canvasWidth / 2f
+                                val centerY = canvasHeight / 2f
+                                val coordOffsetMultiplier = 8000f
 
-                            // Draw  Streets/Roads
-                            drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(0f, centerY - 80), Offset(canvasWidth, centerY + 120), strokeWidth = 6f)
-                            drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(centerX - 150, 0f), Offset(centerX + 80, canvasHeight), strokeWidth = 6f)
-                            drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(centerX + 200, 0f), Offset(centerX - 240, canvasHeight), strokeWidth = 4f)
+                                // Draw Grid Coordinates
+                                val gridSpacing = 60f
+                                var x = 0f
+                                while (x < canvasWidth) {
+                                    drawLine(
+                                        color = Color(0xFF00E676).copy(alpha = 0.05f),
+                                        start = Offset(x, 0f),
+                                        end = Offset(x, canvasHeight),
+                                        strokeWidth = 1f
+                                    )
+                                    x += gridSpacing
+                                }
+                                var y = 0f
+                                while (y < canvasHeight) {
+                                    drawLine(
+                                        color = Color(0xFF00E676).copy(alpha = 0.05f),
+                                        start = Offset(0f, y),
+                                        end = Offset(canvasWidth, y),
+                                        strokeWidth = 1f
+                                    )
+                                    y += gridSpacing
+                                }
 
-                            // Draw Radar sweeping circle waves
-                            val maxRadarRadius = Math.max(canvasWidth, canvasHeight) / 2.5f
-                            drawCircle(
-                                color = Color(0xFF00E676).copy(alpha = 0.2f * (1f - radarProgress)),
-                                radius = maxRadarRadius * radarProgress,
-                                center = Offset(centerX, centerY),
-                                style = Stroke(width = 2f)
-                            )
+                                // Draw  Streets/Roads
+                                drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(0f, centerY - 80), Offset(canvasWidth, centerY + 120), strokeWidth = 6f)
+                                drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(centerX - 150, 0f), Offset(centerX + 80, canvasHeight), strokeWidth = 6f)
+                                drawLine(Color(0xFF2979FF).copy(alpha = 0.12f), Offset(centerX + 200, 0f), Offset(centerX - 240, canvasHeight), strokeWidth = 4f)
 
-                            // Draw Safe Zone Geofence Circle on Map
-                            if (geofenceEnabled) {
-                                val safeX = centerX + ((safeCenterLng - (-122.4194)) * coordOffsetMultiplier).toFloat()
-                                val safeY = centerY - ((safeCenterLat - 37.7749) * coordOffsetMultiplier).toFloat()
-                                val safeRadiusPx = (safeZoneRadiusMeters / 8.0).toFloat().coerceIn(35f, 220f)
-                                val zoneColor = if (geofenceBreached) DangerRed else EmeraldNeon
-
-                                // Filled Safe Zone
+                                // Draw Radar sweeping circle waves
+                                val maxRadarRadius = Math.max(canvasWidth, canvasHeight) / 2.5f
                                 drawCircle(
-                                    color = zoneColor.copy(alpha = 0.12f),
-                                    radius = safeRadiusPx,
-                                    center = Offset(safeX, safeY)
-                                )
-                                // Perimeter Ring
-                                drawCircle(
-                                    color = zoneColor.copy(alpha = 0.7f),
-                                    radius = safeRadiusPx,
-                                    center = Offset(safeX, safeY),
+                                    color = Color(0xFF00E676).copy(alpha = 0.2f * (1f - radarProgress)),
+                                    radius = maxRadarRadius * radarProgress,
+                                    center = Offset(centerX, centerY),
                                     style = Stroke(width = 2f)
                                 )
-                                // Center Anchor Dot
-                                drawCircle(
-                                    color = zoneColor,
-                                    radius = 5f,
-                                    center = Offset(safeX, safeY)
-                                )
 
-                                // Threat vector line if breached
-                                activeDevice?.let { dev ->
-                                    val devX = centerX + ((dev.longitude - (-122.4194)) * coordOffsetMultiplier).toFloat()
-                                    val devY = centerY - ((dev.latitude - 37.7749) * coordOffsetMultiplier).toFloat()
-                                    if (geofenceBreached) {
-                                        drawLine(
-                                            color = DangerRed,
-                                            start = Offset(safeX, safeY),
-                                            end = Offset(devX, devY),
-                                            strokeWidth = 3f
+                                // Draw Safe Zone Geofence Circle on Map
+                                val cLat = safeCenterLat
+                                val cLng = safeCenterLng
+                                if (geofenceEnabled && cLat != null && cLng != null) {
+                                    val safeX = centerX + ((cLng - originLng) * coordOffsetMultiplier).toFloat()
+                                    val safeY = centerY - ((cLat - originLat) * coordOffsetMultiplier).toFloat()
+                                    val safeRadiusPx = (safeZoneRadiusMeters / 8.0).toFloat().coerceIn(35f, 220f)
+                                    val zoneColor = if (geofenceBreached) DangerRed else EmeraldNeon
+
+                                    // Filled Safe Zone
+                                    drawCircle(
+                                        color = zoneColor.copy(alpha = 0.12f),
+                                        radius = safeRadiusPx,
+                                        center = Offset(safeX, safeY)
+                                    )
+                                    // Perimeter Ring
+                                    drawCircle(
+                                        color = zoneColor.copy(alpha = 0.7f),
+                                        radius = safeRadiusPx,
+                                        center = Offset(safeX, safeY),
+                                        style = Stroke(width = 2f)
+                                    )
+                                    // Center Anchor Dot
+                                    drawCircle(
+                                        color = zoneColor,
+                                        radius = 5f,
+                                        center = Offset(safeX, safeY)
+                                    )
+
+                                    // Threat vector line if breached
+                                    activeDevice?.let { dev ->
+                                        val devLat = dev.latitude
+                                        val devLng = dev.longitude
+                                        if (devLat != null && devLng != null) {
+                                            val devX = centerX + ((devLng - originLng) * coordOffsetMultiplier).toFloat()
+                                            val devY = centerY - ((devLat - originLat) * coordOffsetMultiplier).toFloat()
+                                            if (geofenceBreached) {
+                                                drawLine(
+                                                    color = DangerRed,
+                                                    start = Offset(safeX, safeY),
+                                                    end = Offset(devX, devY),
+                                                    strokeWidth = 3f
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Draw Enrolled Devices Ping Circles
+                                devices.forEach { dev ->
+                                    val devLat = dev.latitude
+                                    val devLng = dev.longitude
+                                    if (devLat != null && devLng != null) {
+                                        val isCurrentSelected = dev.id == selectedDeviceId
+                                        val mapX = centerX + ((devLng - originLng) * coordOffsetMultiplier).toFloat()
+                                        val mapY = centerY - ((devLat - originLat) * coordOffsetMultiplier).toFloat()
+
+                                        val accuracyRadius = if (isCurrentSelected) 50f else 35f
+                                        drawCircle(
+                                            color = if (dev.isOnline) Color(0xFF00E676).copy(alpha = 0.12f) else Color.Gray.copy(alpha = 0.1f),
+                                            radius = accuracyRadius,
+                                            center = Offset(mapX, mapY)
+                                        )
+
+                                        // Inner Glowing Center Dot
+                                        drawCircle(
+                                            color = if (geofenceBreached && dev.name == geofenceBreachDeviceName) DangerRed else if (isCurrentSelected) Color(0xFF2979FF) else if (dev.isOnline) Color(0xFF00E676) else Color.Gray,
+                                            radius = if (isCurrentSelected) 8f else 5f,
+                                            center = Offset(mapX, mapY)
                                         )
                                     }
                                 }
-                            }
-
-                            // Draw Enrolled Devices Ping Circles
-                            devices.forEach { dev ->
-                                val isCurrentSelected = dev.id == selectedDeviceId
-                                val mapX = centerX + ((dev.longitude - (-122.4194)) * coordOffsetMultiplier).toFloat()
-                                val mapY = centerY - ((dev.latitude - 37.7749) * coordOffsetMultiplier).toFloat()
-
-                                val accuracyRadius = if (isCurrentSelected) 50f else 35f
-                                drawCircle(
-                                    color = if (dev.isOnline) Color(0xFF00E676).copy(alpha = 0.12f) else Color.Gray.copy(alpha = 0.1f),
-                                    radius = accuracyRadius,
-                                    center = Offset(mapX, mapY)
-                                )
-
-                                // Inner Glowing Center Dot
-                                drawCircle(
-                                    color = if (geofenceBreached && dev.name == geofenceBreachDeviceName) DangerRed else if (isCurrentSelected) Color(0xFF2979FF) else if (dev.isOnline) Color(0xFF00E676) else Color.Gray,
-                                    radius = if (isCurrentSelected) 8f else 5f,
-                                    center = Offset(mapX, mapY)
-                                )
                             }
                         }
 
@@ -603,9 +705,10 @@ fun LocationScreen(
                                     color = Color.Black.copy(alpha = 0.75f),
                                     shape = RoundedCornerShape(4.dp)
                                 ) {
+                                    val acc = activeDevice?.locationAccuracyMeters ?: -1f
                                     Text(
-                                        text = "GPS SATELLITES: 4 ACTIVE",
-                                        color = MaterialTheme.colorScheme.primary,
+                                        text = if (acc > 0f) "GPS ACCURACY: ±${acc.toInt()}m" else "GPS FIX: UNAVAILABLE",
+                                        color = if (acc > 0f) MaterialTheme.colorScheme.primary else Color.LightGray,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -635,15 +738,17 @@ fun LocationScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                         Text(
                                             text = "${dev.name} ${if (geofenceBreached && dev.name == geofenceBreachDeviceName) "(OUTSIDE)" else ""}",
                                             color = if (geofenceBreached && dev.name == geofenceBreachDeviceName) DangerRed else Color.White,
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 11.sp
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "LAT: ${"%.6f".format(dev.latitude)} | LNG: ${"%.6f".format(dev.longitude)}",
+                                            text = "LAT: ${dev.latitude?.let { "%.6f".format(Locale.US, it) } ?: "N/A"} | LNG: ${dev.longitude?.let { "%.6f".format(Locale.US, it) } ?: "N/A"}",
                                             color = Color.LightGray,
                                             fontSize = 9.5.sp,
                                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
@@ -654,10 +759,10 @@ fun LocationScreen(
                                             fontSize = 9.5.sp,
                                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
                                         )
-                                        val isStationary = !geofenceBreached
+                                        val isInside = !geofenceBreached
                                         Text(
-                                            text = "STATUS: ${if (isStationary) "STATIONARY" else "IN MOTION (4.2 m/s)"}",
-                                            color = if (isStationary) Color.LightGray else AlertOrange,
+                                            text = "PERIMETER: ${if (isInside) "WITHIN SAFE ZONE" else "OUTSIDE SAFE ZONE"}",
+                                            color = if (isInside) EmeraldNeon else AlertOrange,
                                             fontSize = 9.5.sp,
                                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
                                         )
@@ -709,7 +814,8 @@ fun LocationScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -870,7 +976,7 @@ fun LocationScreen(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "LAT: ${"%.6f".format(safeCenterLat)} | LNG: ${"%.6f".format(safeCenterLng)}",
+                                text = "LAT: ${safeCenterLat?.let { "%.6f".format(it) } ?: "N/A"} | LNG: ${safeCenterLng?.let { "%.6f".format(it) } ?: "N/A"}",
                                 fontSize = 11.sp,
                                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -913,7 +1019,9 @@ fun LocationScreen(
         // Selected Device Selector Toggles
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 devices.forEach { dev ->
@@ -981,7 +1089,7 @@ fun LocationScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = "High-Precision GPS Mode",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -1047,7 +1155,7 @@ fun LocationScreen(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Coords: (${"%.6f".format(item.second.first)}, ${"%.6f".format(item.second.second)}) — Last updated ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(item.first))}",
+                        text = "Coords: (${"%.6f".format(item.second.first)}, ${"%.6f".format(item.second.second)}) — Last updated ${breadcrumbTimeFormat.format(Date(item.first))}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                     )

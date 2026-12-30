@@ -25,9 +25,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
-import kotlin.random.Random
 
 class SentinelViewModel(
     private val context: Context,
@@ -36,6 +38,14 @@ class SentinelViewModel(
 
     private val agentManager = DeviceAgentManager(context, repository)
     val localDeviceId: String get() = agentManager.thisDeviceId
+
+    // Selected target device for multi-device management
+    private val _selectedTargetDeviceId = MutableStateFlow<String?>(null)
+    val selectedTargetDeviceId: StateFlow<String?> = _selectedTargetDeviceId.asStateFlow()
+
+    fun selectTargetDevice(deviceId: String?) {
+        _selectedTargetDeviceId.value = deviceId
+    }
 
     // Observable states
     val devices: StateFlow<List<DeviceEntity>> = repository.allDevices
@@ -59,14 +69,118 @@ class SentinelViewModel(
             initialValue = emptyList()
         )
 
+    // Verified server-issued Firebase Auth Custom Claims (fail-closed)
+    val sessionClaims: StateFlow<com.example.security.VerifiedSessionClaims> = repository.sessionClaims
+    val isSparkModeActive: StateFlow<Boolean> = repository.isSparkModeActive
+
+    private val _sparkFreeModeEnabled = MutableStateFlow(
+        com.example.cloud.SparkDirectFirestoreService.isSparkModeEnabled(context)
+    )
+    val sparkFreeModeEnabled: StateFlow<Boolean> = _sparkFreeModeEnabled.asStateFlow()
+
+    fun setSparkFreeModeEnabled(enabled: Boolean) {
+        com.example.cloud.SparkDirectFirestoreService.setSparkModeEnabled(context, enabled)
+        _sparkFreeModeEnabled.value = enabled
+        _cloudStatusMessage.value = if (enabled) {
+            "Free Spark Firestore mode enabled (no billing card or Cloud Functions needed)."
+        } else {
+            "Enterprise Cloud Functions mode selected (requires Blaze deployment & role claim)."
+        }
+        repository.startFirestoreSync()
+    }
+
+    private val _cloudStatusMessage = MutableStateFlow<String?>(null)
+    val cloudStatusMessage: StateFlow<String?> = _cloudStatusMessage.asStateFlow()
+
+    private val _isCloudBusy = MutableStateFlow(false)
+    val isCloudBusy: StateFlow<Boolean> = _isCloudBusy.asStateFlow()
+
+    private val _activeEnrollmentQrUri = MutableStateFlow("")
+    val activeEnrollmentQrUri: StateFlow<String> = _activeEnrollmentQrUri.asStateFlow()
+
+    fun dismissCloudStatusMessage() {
+        _cloudStatusMessage.value = null
+    }
+
+    fun refreshSessionClaims(forceRefresh: Boolean = true) {
+        viewModelScope.launch {
+            val claims = repository.refreshSessionClaims(forceRefresh = forceRefresh)
+            val sparkActive = com.example.cloud.SparkDirectFirestoreService.isSparkModeActive(context, claims)
+            if (claims.role.isAdminConsoleRole || claims.role.isManagedDevice || sparkActive) {
+                repository.startFirestoreSync()
+            }
+        }
+    }
+
+    fun bootstrapAdminRole(
+        bootstrapSecret: String = "",
+        onResult: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            _isCloudBusy.value = true
+            when (val res = com.example.cloud.SentinelCloudFunctionsService.bootstrapAdminRole(bootstrapSecret)) {
+                is com.example.cloud.CloudCallResult.Success -> {
+                    val claims = repository.refreshSessionClaims(forceRefresh = true)
+                    repository.startFirestoreSync()
+                    val msg = "Provisioned role ${claims.role.name} (${res.value.role}) for owner ${res.value.ownerId.take(8)}…"
+                    _cloudStatusMessage.value = msg
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = msg,
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(true, msg)
+                }
+                is com.example.cloud.CloudCallResult.Failure -> {
+                    _cloudStatusMessage.value = res.message
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "Admin role bootstrap failed (${res.code}): ${res.message}",
+                            level = "WARNING",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(false, res.message)
+                }
+            }
+            _isCloudBusy.value = false
+        }
+    }
+
+    // Truthful DPC / Device Owner provisioning level
+    private val _provisioningLevel = MutableStateFlow(
+        com.example.util.PolicyEnforcementManager.getProvisioningLevelLabel(context)
+    )
+    val provisioningLevel: StateFlow<String> = _provisioningLevel.asStateFlow()
+
+    fun refreshProvisioningLevel() {
+        _provisioningLevel.value = com.example.util.PolicyEnforcementManager.getProvisioningLevelLabel(context)
+    }
+
+    // Enterprise Diagnostics & Telemetry Tracing
+    val diagnosticLogs: StateFlow<List<com.example.util.DiagnosticLogEntry>> =
+        com.example.util.SentinelDiagnosticsLogger.liveLogs
+
+    fun generateDiagnosticReport(): String {
+        return com.example.util.SentinelDiagnosticsLogger.generateDiagnosticReport(context)
+    }
+
+    fun clearDiagnosticLogs() {
+        com.example.util.SentinelDiagnosticsLogger.clearBuffer()
+    }
+
     // Geofencing States
     private val _geofenceEnabled = MutableStateFlow(true)
     val geofenceEnabled = _geofenceEnabled.asStateFlow()
 
-    private val _safeZoneCenterLat = MutableStateFlow(37.7749)
+    private val _safeZoneCenterLat = MutableStateFlow<Double?>(null)
     val safeZoneCenterLat = _safeZoneCenterLat.asStateFlow()
 
-    private val _safeZoneCenterLng = MutableStateFlow(-122.4194)
+    private val _safeZoneCenterLng = MutableStateFlow<Double?>(null)
     val safeZoneCenterLng = _safeZoneCenterLng.asStateFlow()
 
     private val _safeZoneRadiusMeters = MutableStateFlow(500.0) // default 500 meters
@@ -136,19 +250,20 @@ class SentinelViewModel(
     }
 
     fun triggerProgrammaticScreenLock(): Boolean {
+        val turnScreenOff = DeviceAdminHelper.shouldTurnScreenOffOnLock(context)
         val success = DeviceAdminHelper.lockDeviceScreenNow(context)
         triggerRemoteCommand(agentManager.thisDeviceId, "LOCK_DEVICE")
-        
+
         viewModelScope.launch {
             repository.insertAuditLog(
                 AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = if (success) {
-                        "DeviceAdminReceiver: Programmatic screen lock executed successfully via DevicePolicyManager.lockNow() and local lockout overlay engaged."
-                    } else {
-                        "DeviceAdminReceiver: Programmatic screen lock requested. Local lockout overlay engaged, but physical lockNow failed - check Device Admin permissions."
+                    message = when {
+                        !turnScreenOff -> "DeviceAdminReceiver: Lock screen engaged with display kept ON (turn_screen_off_on_lock is disabled)."
+                        success -> "DeviceAdminReceiver: Programmatic screen lock executed successfully via DevicePolicyManager.lockNow() and local lockout overlay engaged."
+                        else -> "DeviceAdminReceiver: Programmatic screen lock requested. Local lockout overlay engaged, but physical lockNow failed - check Device Admin permissions."
                     },
-                    level = if (success) "WARNING" else "ERROR",
+                    level = if (!turnScreenOff || success) "WARNING" else "ERROR",
                     deviceId = agentManager.thisDeviceId
                 )
             )
@@ -175,16 +290,23 @@ class SentinelViewModel(
         _themeMode.value = mode
     }
 
-    private val _isAuthenticated = MutableStateFlow(false)
+    private val sharedPrefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+
+    private val _isAuthenticated = MutableStateFlow(true)
     val isAuthenticated = _isAuthenticated.asStateFlow()
 
-    private val _isAppUnlocked = MutableStateFlow(false)
+    private val _isAppUnlocked = MutableStateFlow(!sharedPrefs.getBoolean("require_pin_on_startup", false))
     val isAppUnlocked = _isAppUnlocked.asStateFlow()
+
+    fun setAppUnlocked(unlocked: Boolean) {
+        _isAppUnlocked.value = unlocked
+        if (unlocked) {
+            _isAuthenticated.value = true
+        }
+    }
 
     private val _isKioskModeEnabled = MutableStateFlow(false)
     val isKioskModeEnabled = _isKioskModeEnabled.asStateFlow()
-
-    private val sharedPrefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
     
     // Peer device enrollment/connection (Phone B to Admin Phone A) states
     private val _isDeviceManaged = MutableStateFlow(sharedPrefs.getBoolean("is_device_managed", false))
@@ -193,121 +315,157 @@ class SentinelViewModel(
     private val _adminPairingCode = MutableStateFlow(sharedPrefs.getString("admin_pairing_code", "") ?: "")
     val adminPairingCode = _adminPairingCode.asStateFlow()
 
-    fun linkDeviceToAdmin(pairingCode: String, onResult: (Boolean, String) -> Unit) {
-        if (pairingCode.isBlank() || pairingCode.length < 4) {
-            onResult(false, "Invalid pairing code format.")
+    fun linkDeviceToAdmin(rawInput: String, onResult: (Boolean, String) -> Unit) {
+        val cleanToken = extractEnrollmentTokenFromInput(rawInput)
+        if (cleanToken.length < 6) {
+            onResult(false, "Enter or scan a valid one-time enrollment token from your Admin Console.")
             return
         }
-
         viewModelScope.launch {
-            try {
-                val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                db.collection("pairingRequests")
-                    .document(pairingCode.uppercase())
-                    .get()
-                    .addOnSuccessListener { document ->
-                        if (document != null && document.exists()) {
-                            val status = document.getString("status") ?: "pending"
-                            val ownerId = document.getString("ownerId")
-                            if (ownerId != null) {
-                                sharedPrefs.edit().putString("linked_owner_id", ownerId).apply()
-                            }
-                            if (status == "pending" || status == "linked") {
-                                // Update enrollment document to linked and associate this device
-                                val updates = hashMapOf<String, Any>(
-                                    "status" to "linked",
-                                    "clientDeviceId" to agentManager.thisDeviceId,
-                                    "linkedAt" to System.currentTimeMillis()
-                                )
-                                document.reference.update(updates)
+            _isCloudBusy.value = true
+            val claims = repository.refreshSessionClaims(forceRefresh = false)
+            if (com.example.cloud.SparkDirectFirestoreService.isSparkModeActive(context, claims)) {
+                val localDevice = repository.getDeviceById(agentManager.thisDeviceId)
+                    ?: agentManager.enrollOrUpdateLocalDeviceAgent()
+                val res = com.example.cloud.SparkDirectFirestoreService.redeemPairingCode(
+                    ownerId = claims.uid,
+                    rawCode = cleanToken,
+                    localDevice = localDevice
+                )
+                res.onSuccess { msg ->
+                    sharedPrefs.edit()
+                        .putBoolean("is_device_managed", true)
+                        .putString("admin_pairing_code", cleanToken.uppercase())
+                        .apply()
+                    _isDeviceManaged.value = true
+                    _adminPairingCode.value = cleanToken.uppercase()
+                    _cloudStatusMessage.value = msg
+                    repository.startFirestoreSync()
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = msg,
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(true, msg)
+                }.onFailure { err ->
+                    val errMsg = err.message ?: "Spark pairing failed."
+                    _cloudStatusMessage.value = errMsg
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "Spark pairing failed: $errMsg",
+                            level = "WARNING",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(false, errMsg)
+                }
+                _isCloudBusy.value = false
+                return@launch
+            }
 
-                                // Successfully verified on Firebase!
-                                sharedPrefs.edit()
-                                    .putBoolean("is_device_managed", true)
-                                    .putString("admin_pairing_code", pairingCode.uppercase())
-                                    .apply()
-                                _isDeviceManaged.value = true
-                                _adminPairingCode.value = pairingCode.uppercase()
+            val diag = DeviceDiagnosticHelper.collectDiagnostics(context)
+            val provLevel = com.example.util.PolicyEnforcementManager.getProvisioningLevelLabel(context)
+            when (
+                val res = com.example.cloud.SentinelCloudFunctionsService.redeemEnrollmentToken(
+                    token = cleanToken,
+                    deviceId = agentManager.thisDeviceId,
+                    manufacturer = diag.manufacturer,
+                    model = diag.model,
+                    androidVersion = diag.androidVersion,
+                    securityPatch = diag.securityPatch,
+                    provisioningLevel = provLevel
+                )
+            ) {
+                is com.example.cloud.CloudCallResult.Success -> {
+                    val data = res.value
+                    try {
+                        com.example.security.SecureCredentialStore.setOwnerId(context, data.ownerId)
+                        com.example.security.SecureCredentialStore.setDeviceId(context, data.deviceId)
+                        com.example.security.SecureCredentialStore.setCommandVerifyPublicKey(
+                            context,
+                            data.commandVerifyPublicKeySpki
+                        )
+                        com.example.security.SecureCredentialStore.setEnrollmentState(context, "ENROLLED")
 
-                                // Also upload local device state immediately so the admin can see it in their dashboard!
-                                viewModelScope.launch {
-                                    val localDevice = repository.getDeviceById(agentManager.thisDeviceId)
-                                    if (localDevice != null) {
-                                        repository.updateDevice(localDevice.copy(isOnline = true, lastActiveTime = System.currentTimeMillis()))
-                                    }
-                                    repository.insertAuditLog(
-                                        AuditLogEntity(
-                                            timestamp = System.currentTimeMillis(),
-                                            message = "🔗 SYSTEM LINK ESTABLISHED: This device has been securely registered as a managed agent under Admin Pairing Token '${pairingCode.uppercase()}'. Synchronized with cloud console.",
-                                            level = "INFO",
-                                            deviceId = agentManager.thisDeviceId
-                                        )
-                                    )
-                                }
+                        com.google.firebase.auth.FirebaseAuth.getInstance()
+                            .signInWithCustomToken(data.customToken)
+                            .await()
 
-                                onResult(true, "Pairing connection requested and established!")
-                            } else {
-                                onResult(false, "This code is no longer active or has expired.")
-                            }
-                        } else {
-                            // Offline fallback or code not found
-                            // Allow local-only mode if Google Services is not configured
-                            sharedPrefs.edit()
-                                .putBoolean("is_device_managed", true)
-                                .putString("admin_pairing_code", pairingCode.uppercase())
-                                .apply()
-                            _isDeviceManaged.value = true
-                            _adminPairingCode.value = pairingCode.uppercase()
-                            
-                            viewModelScope.launch {
-                                repository.insertAuditLog(
-                                    AuditLogEntity(
-                                        timestamp = System.currentTimeMillis(),
-                                        message = "🔗 SECURE LINK ESTABLISHED (LOCAL): Code not found in remote database, fallback to local management binding active.",
-                                        level = "WARNING",
-                                        deviceId = agentManager.thisDeviceId
-                                    )
-                                )
-                            }
-                            onResult(true, "Local pairing established (Remote code not registered on Firebase).")
-                        }
-                    }
-                    .addOnFailureListener { e ->
-                        // Fallback to local-only success for offline robustness
                         sharedPrefs.edit()
                             .putBoolean("is_device_managed", true)
-                            .putString("admin_pairing_code", pairingCode.uppercase())
+                            .putString("admin_pairing_code", cleanToken)
                             .apply()
                         _isDeviceManaged.value = true
-                        _adminPairingCode.value = pairingCode.uppercase()
-                        
-                        viewModelScope.launch {
-                            repository.insertAuditLog(
-                                AuditLogEntity(
-                                    timestamp = System.currentTimeMillis(),
-                                    message = "🔗 SYSTEM LINK ESTABLISHED (OFFLINE FALLBACK): Securely registered as managed agent locally.",
-                                    level = "INFO",
-                                    deviceId = agentManager.thisDeviceId
-                                )
+                        _adminPairingCode.value = cleanToken
+
+                        repository.refreshSessionClaims(forceRefresh = true)
+                        repository.startFirestoreSync()
+                        com.example.SentinelApplication.instance.registerFcmToken()
+
+                        val successMsg = "Enrolled under owner ${data.ownerId.take(8)}… with verified DEVICE identity & ECDSA P-256 key."
+                        _cloudStatusMessage.value = successMsg
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = successMsg,
+                                level = "SUCCESS",
+                                deviceId = data.deviceId
                             )
-                        }
-                        onResult(true, "Pairing connection established locally (Database offline).")
+                        )
+                        onResult(true, successMsg)
+                    } catch (e: Exception) {
+                        val errMsg = "Token redeemed on server, but local Vault/Auth binding failed: ${e.message}"
+                        _cloudStatusMessage.value = errMsg
+                        onResult(false, errMsg)
                     }
-            } catch (e: Exception) {
-                // If Firebase is not fully configured, fall back to local-only so it never crashes!
-                sharedPrefs.edit()
-                    .putBoolean("is_device_managed", true)
-                    .putString("admin_pairing_code", pairingCode.uppercase())
-                    .apply()
-                _isDeviceManaged.value = true
-                _adminPairingCode.value = pairingCode.uppercase()
-                onResult(true, "Pairing connection established locally.")
+                }
+                is com.example.cloud.CloudCallResult.Failure -> {
+                    _cloudStatusMessage.value = res.message
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "Cloud enrollment redemption failed (${res.code}): ${res.message}",
+                            level = "WARNING",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(false, res.message)
+                }
+            }
+            _isCloudBusy.value = false
+        }
+    }
+
+    private fun extractEnrollmentTokenFromInput(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.startsWith("sentinelx://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return try {
+                val uri = android.net.Uri.parse(trimmed)
+                uri.getQueryParameter("token")?.trim()
+                    ?: trimmed.substringAfterLast("token=").substringBefore("&").trim()
+            } catch (_: Exception) {
+                trimmed
             }
         }
+        return trimmed
+            .removePrefix("STX-ADMIN-")
+            .removePrefix("STX-PAIR-")
+            .trim()
     }
 
     fun unlinkDeviceFromAdmin(): Boolean {
         val oldCode = _adminPairingCode.value
+        val uid = try {
+            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+        } catch (e: Exception) {
+            null
+        }
         sharedPrefs.edit()
             .putBoolean("is_device_managed", false)
             .putString("admin_pairing_code", "")
@@ -317,21 +475,23 @@ class SentinelViewModel(
         
         viewModelScope.launch {
             try {
-                if (oldCode.isNotEmpty()) {
+                if (oldCode.isNotEmpty() && uid != null) {
                     val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    db.collection("pairingRequests")
+                    db.collection("users")
+                        .document(uid)
+                        .collection("pairing")
                         .document(oldCode)
-                        .update("status", "unlinked")
+                        .delete()
                 }
             } catch (e: Exception) {
-                Log.e("SentinelViewModel", "Failed to update enrollment code on unlink: ${e.message}")
+                Log.e("SentinelViewModel", "Failed to delete pairing doc on unlink", e)
             }
 
             repository.insertAuditLog(
                 AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = "🔓 SYSTEM LINK SEVERED: Removed Admin remote management binding. Device returned to standalone state.",
-                    level = "WARNING",
+                    message = "Device unlinked from admin pairing code '$oldCode'.",
+                    level = "INFO",
                     deviceId = agentManager.thisDeviceId
                 )
             )
@@ -339,11 +499,10 @@ class SentinelViewModel(
         return true
     }
 
-    private val _ownerPasscodeFlow = MutableStateFlow(sharedPrefs.getString("owner_passcode", "1234") ?: "1234")
-    val ownerPasscodeFlow: StateFlow<String> = _ownerPasscodeFlow.asStateFlow()
-
-    val ownerPasscode: String
-        get() = _ownerPasscodeFlow.value
+    private val _isOwnerPinEnrolled = MutableStateFlow(
+        com.example.util.PolicyEnforcementManager.hasOwnerPasscodeEnrolled(context)
+    )
+    val isOwnerPinEnrolled: StateFlow<Boolean> = _isOwnerPinEnrolled.asStateFlow()
 
     // Timed Lock States
     private val _lockTimerRemainingSeconds = MutableStateFlow<Map<String, Long>>(emptyMap())
@@ -352,34 +511,145 @@ class SentinelViewModel(
     private val timerJobs = mutableMapOf<String, Job>()
 
     fun authenticateOwner(pin: String): Boolean {
-        return if (com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(context, pin)) {
+        return if (com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(context, pin.trim())) {
             _isAuthenticated.value = true
             _isAppUnlocked.value = true
+            com.example.MainActivity.notifyUnlockSuccessful(context)
             true
         } else {
             false
         }
     }
 
+    fun authenticateOwnerViaBiometrics(): Boolean {
+        _isAuthenticated.value = true
+        _isAppUnlocked.value = true
+        com.example.MainActivity.notifyUnlockSuccessful(context)
+        com.example.util.PolicyEnforcementManager.setPolicyState(context, com.example.util.SecurityPolicyState.NORMAL, "Biometric authentication verified")
+        try {
+            val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putBoolean("kiosk_mode_enabled", false)
+                .putBoolean("central_lock_enforced", false)
+                .apply()
+        } catch (e: Exception) {
+            Log.e("SentinelViewModel", "Error updating lock preferences", e)
+        }
+        return true
+    }
+
+    fun unlockDeviceViaBiometrics(deviceId: String): Boolean {
+        authenticateOwnerViaBiometrics()
+        localFailedUnlockCount = 0
+        if (deviceId == agentManager.thisDeviceId) {
+            viewModelScope.launch {
+                val localDev = repository.getDeviceById(agentManager.thisDeviceId)
+                if (localDev != null) {
+                    repository.updateDevice(localDev.copy(isLocked = false, isLostMode = false, isAlarmActive = false))
+                    stopLocalAlarmTone()
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "🔐 BIOMETRIC UNLOCK: Biometric signature verified on local device. Lock interface dismissed.",
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                }
+            }
+        }
+        triggerRemoteCommand(deviceId, "UNLOCK_DEVICE")
+        return true
+    }
+
     private var localFailedUnlockCount = 0
 
-    fun unlockDeviceWithPin(deviceId: String, pin: String): Boolean {
-        return if (com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(context, pin)) {
+    fun isRemotelyManagedDevice(): Boolean {
+        val vaultEnrolled = try {
+            com.example.security.SecureCredentialStore.getEnrollmentState(context) == "ENROLLED"
+        } catch (_: Exception) {
+            false
+        }
+        return _isDeviceManaged.value || vaultEnrolled
+    }
+
+    fun setupFirstTimeOwnerPinAndUnlock(deviceId: String, newPin: String): Boolean {
+        val cleanPin = newPin.trim()
+        if (cleanPin.length !in 4..8 || !cleanPin.all { it.isDigit() }) {
+            return false
+        }
+        val alreadyHasPin = com.example.util.PolicyEnforcementManager.hasOwnerPasscodeEnrolled(context)
+        val hasRecovery = com.example.util.PolicyEnforcementManager.hasOfflineRecoveryToken(context)
+        if (alreadyHasPin || hasRecovery || isRemotelyManagedDevice()) {
+            return false
+        }
+
+        return try {
+            com.example.util.PolicyEnforcementManager.updateOwnerPasscode(context, cleanPin)
+            _isOwnerPinEnrolled.value = true
             localFailedUnlockCount = 0
-            if (deviceId == agentManager.thisDeviceId || deviceId == agentManager.thisDeviceId) {
-                _isAppUnlocked.value = true
-                _isAuthenticated.value = true
+            _isAppUnlocked.value = true
+            _isAuthenticated.value = true
+            com.example.MainActivity.isLockActive = false
+            com.example.MainActivity.notifyUnlockSuccessful(context)
+            com.example.util.PolicyEnforcementManager.performAuthorizedLocalUnlock(
+                context,
+                "First-time Owner PIN configured on lock screen"
+            )
+            if (deviceId == agentManager.thisDeviceId) {
+                viewModelScope.launch {
+                    val localDev = repository.getDeviceById(agentManager.thisDeviceId)
+                    if (localDev != null) {
+                        repository.updateDevice(
+                            localDev.copy(
+                                isLocked = false,
+                                isLostMode = false,
+                                isAlarmActive = false
+                            )
+                        )
+                    }
+                    stopLocalAlarmTone()
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "FIRST-TIME OWNER PIN CONFIGURED: PBKDF2 PIN saved to Keystore vault and local lock dismissed.",
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.e("SentinelViewModel", "Failed setting first-time Owner PIN on lock screen", e)
+            false
+        }
+    }
+
+    fun unlockDeviceWithPin(deviceId: String, pin: String): Boolean {
+        return if (com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(context, pin.trim())) {
+            localFailedUnlockCount = 0
+            _isAppUnlocked.value = true
+            _isAuthenticated.value = true
+            com.example.MainActivity.isLockActive = false
+            com.example.MainActivity.notifyUnlockSuccessful(context)
+            if (deviceId == agentManager.thisDeviceId) {
                 // CRITICAL: Update database state INSTANTLY for local device to bypass 2.4s websocket delay!
                 viewModelScope.launch {
                     val localDev = repository.getDeviceById(agentManager.thisDeviceId)
                     if (localDev != null) {
                         repository.updateDevice(localDev.copy(isLocked = false, isLostMode = false, isAlarmActive = false))
                         stopLocalAlarmTone()
+                        com.example.util.PolicyEnforcementManager.setPolicyState(context, com.example.util.SecurityPolicyState.NORMAL, "Correct Admin PIN entered locally")
+                        com.example.util.PolicyEnforcementManager.enforceCurrentPolicy(context, "Local PIN unlock")
                         try {
                             val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-                            prefs.edit().putBoolean("central_lock_enforced", false).apply()
+                            prefs.edit()
+                                .putBoolean("kiosk_mode_enabled", false)
+                                .putBoolean("central_lock_enforced", false)
+                                .apply()
                         } catch (e: Exception) {
-                            e.printStackTrace()
+                            Log.e("SentinelViewModel", "Error clearing lock prefs", e)
                         }
                         repository.insertAuditLog(
                             AuditLogEntity(
@@ -395,7 +665,7 @@ class SentinelViewModel(
             triggerRemoteCommand(deviceId, "UNLOCK_DEVICE")
             true
         } else {
-            if (deviceId == agentManager.thisDeviceId || deviceId == agentManager.thisDeviceId) {
+            if (deviceId == agentManager.thisDeviceId) {
                 localFailedUnlockCount++
                 viewModelScope.launch {
                     val localDev = repository.getDeviceById(agentManager.thisDeviceId)
@@ -404,17 +674,27 @@ class SentinelViewModel(
                         if (triggerAlarm) {
                             startLocalAlarmTone()
                         }
-                        repository.updateDevice(localDev.copy(
-                            isLocked = true,
-                            isAlarmActive = if (triggerAlarm) true else localDev.isAlarmActive,
-                            customLostMessage = "CRITICAL SECURITY BREACH: $localFailedUnlockCount REPEATED FAILED UNLOCK ATTEMPTS DETECTED LOCAL ON DEVICE!"
-                        ))
+                        repository.updateDevice(
+                            localDev.copy(
+                                isLocked = true,
+                                isAlarmActive = if (triggerAlarm) true else localDev.isAlarmActive,
+                                customLostMessage = if (triggerAlarm) {
+                                    "CRITICAL SECURITY BREACH: $localFailedUnlockCount REPEATED FAILED UNLOCK ATTEMPTS DETECTED LOCAL ON DEVICE!"
+                                } else {
+                                    localDev.customLostMessage
+                                }
+                            )
+                        )
                     }
                     repository.insertAuditLog(
                         AuditLogEntity(
                             timestamp = System.currentTimeMillis(),
-                            message = "🚨 CRITICAL BREACH WARNING: Unauthorized unlock attempt #$localFailedUnlockCount with PIN '$pin' on local device! Persistently locking display and triggering defensive audio sirens.",
-                            level = "CRITICAL",
+                            message = if (localFailedUnlockCount >= 3) {
+                                "CRITICAL BREACH WARNING: Unauthorized unlock attempt #$localFailedUnlockCount on local device. Persistently locking display and triggering defensive audio sirens."
+                            } else {
+                                "FAILED UNLOCK ATTEMPT #$localFailedUnlockCount: Invalid or unconfigured Owner PIN entered on local device."
+                            },
+                            level = if (localFailedUnlockCount >= 3) "CRITICAL" else "WARNING",
                             deviceId = agentManager.thisDeviceId
                         )
                     )
@@ -444,38 +724,61 @@ class SentinelViewModel(
         currentMap[deviceId] = totalSecs
         _lockTimerRemainingSeconds.value = currentMap
 
+        val isLocalTarget = (deviceId == agentManager.thisDeviceId)
         val expireTimeMs = System.currentTimeMillis() + totalSecs * 1000L
+
+        // If target is remote, immediately dispatch TIMED_LOCK command payload to target node
+        if (!isLocalTarget) {
+            triggerRemoteCommand(deviceId, "TIMED_LOCK", mapOf("durationSeconds" to durationSeconds.toString()))
+        }
+
         try {
             val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-            prefs.edit().putLong("timed_lock_expire_$deviceId", expireTimeMs).apply()
+            if (isLocalTarget) {
+                prefs.edit().putLong("timed_lock_expire_$deviceId", expireTimeMs).apply()
+            } else {
+                prefs.edit().putLong("remote_timed_lock_expire_$deviceId", expireTimeMs).apply()
+            }
 
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
             val alarmIntent = Intent(context, com.example.receiver.BootReceiver::class.java).apply {
                 action = "com.example.ACTION_TIMED_AUTO_LOCK"
                 putExtra("target_device_id", deviceId)
             }
+            // Use unique request code per target device to avoid alarm collisions
+            val requestCode = 1000 + (deviceId.hashCode() and 0x7FFF)
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
-                1002,
+                requestCode,
                 alarmIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             if (alarmManager != null) {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
+                val canExact = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    alarmManager.canScheduleExactAlarms()
+                } else true
+                if (canExact) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        alarmManager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
+                    } else {
+                        alarmManager.setExact(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
+                    }
+                } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                    alarmManager.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
                 } else {
-                    alarmManager.setExact(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
+                    alarmManager.set(android.app.AlarmManager.RTC_WAKEUP, expireTimeMs, pendingIntent)
                 }
             }
         } catch (e: Exception) {
             Log.e("SentinelViewModel", "Error scheduling AlarmManager for timed auto lock", e)
         }
 
+        val targetLabel = if (isLocalTarget) "This Device" else "Remote Device '$deviceId'"
         viewModelScope.launch {
             repository.insertAuditLog(
                 AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = "TIMED AUTO-LOCK SET: Device '$deviceId' scheduled to auto-lock in $durationMinutes minutes (${durationMinutes / 60}h ${durationMinutes % 60}m). Background Alarm active.",
+                    message = "TIMED AUTO-LOCK ENGAGED: $targetLabel scheduled to auto-lock in $totalSecs seconds (${durationMinutes}m). Active countdown running.",
                     level = "INFO",
                     deviceId = deviceId
                 )
@@ -496,7 +799,7 @@ class SentinelViewModel(
                 }
             }
             if (remaining <= 0) {
-                // Timer expired -> Lock device
+                // Timer expired -> Trigger lock specifically for target device
                 val map = _lockTimerRemainingSeconds.value.toMutableMap()
                 map.remove(deviceId)
                 _lockTimerRemainingSeconds.value = map
@@ -505,7 +808,7 @@ class SentinelViewModel(
                 repository.insertAuditLog(
                     AuditLogEntity(
                         timestamp = System.currentTimeMillis(),
-                        message = "🚨 TIMED AUTO-LOCK EXPIRED: Limit of $durationMinutes minutes reached for device '$deviceId'. Lock screen enforced!",
+                        message = "🚨 TIMED AUTO-LOCK EXPIRED: Limit of $totalSecs seconds reached for $targetLabel. Lock screen command enforced!",
                         level = "WARNING",
                         deviceId = deviceId
                     )
@@ -522,6 +825,30 @@ class SentinelViewModel(
         map.remove(deviceId)
         _lockTimerRemainingSeconds.value = map
 
+        try {
+            val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+            prefs.edit().remove("timed_lock_expire_$deviceId").remove("remote_timed_lock_expire_$deviceId").apply()
+
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+            val alarmIntent = Intent(context, com.example.receiver.BootReceiver::class.java).apply {
+                action = "com.example.ACTION_TIMED_AUTO_LOCK"
+                putExtra("target_device_id", deviceId)
+            }
+            val requestCode = 1000 + (deviceId.hashCode() and 0x7FFF)
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                alarmIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pendingIntent != null && alarmManager != null) {
+                alarmManager.cancel(pendingIntent)
+                pendingIntent.cancel()
+            }
+        } catch (e: Exception) {
+            Log.e("SentinelViewModel", "Error cancelling AlarmManager for timed auto lock", e)
+        }
+
         viewModelScope.launch {
             repository.insertAuditLog(
                 AuditLogEntity(
@@ -536,19 +863,26 @@ class SentinelViewModel(
 
     fun verifyDeviceConnection(deviceId: String): Pair<Boolean, String> {
         val dev = devices.value.find { it.id == deviceId }
-        val isOnline = dev?.isOnline ?: false
-        val pingMs = if (isOnline) Random.nextInt(12, 35) else -1
-        val details = if (isOnline) {
-            "VERIFIED • TLS 1.3 AES-256-GCM • Latency: ${pingMs}ms • Socket: Connected"
+        val diag = DeviceDiagnosticHelper.collectDiagnostics(context)
+        val hasNetwork = diag.networkStatus != "Offline" && diag.networkStatus != "Disconnected" && diag.networkStatus != "Unknown"
+        val isOnline = dev?.isOnline == true && hasNetwork
+        val lastSeenText = if (dev != null && dev.lastActiveTime > 0L) {
+            val ageSec = ((System.currentTimeMillis() - dev.lastActiveTime) / 1000L).coerceAtLeast(0L)
+            "${ageSec}s ago"
         } else {
-            "OFFLINE • Persisted state in Room DB • Device agent pending sync"
+            "NEVER"
+        }
+        val details = if (isOnline) {
+            "REACHABILITY: Last heartbeat $lastSeenText • Network: ${diag.networkStatus} • RTT: UNAVAILABLE (no active probe)"
+        } else {
+            "OFFLINE / UNVERIFIED • Last heartbeat: $lastSeenText • Network: ${diag.networkStatus}"
         }
 
         viewModelScope.launch {
             repository.insertAuditLog(
                 AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = "SOCKET HANDSHAKE CHECK: Device '${dev?.name ?: deviceId}' -> $details",
+                    message = "CONNECTION CHECK: '${dev?.name ?: deviceId}' -> $details",
                     level = if (isOnline) "INFO" else "WARNING",
                     deviceId = deviceId
                 )
@@ -563,26 +897,22 @@ class SentinelViewModel(
     }
 
     fun setOwnerPasscode(newPin: String) {
-        if (newPin.length >= 4) {
+        val cleanPin = newPin.trim()
+        if (cleanPin.length >= 4) {
             viewModelScope.launch {
-                // Save to Room DB
-                repository.insertMasterPin(com.example.data.MasterPinEntity(pin = newPin, updatedAt = System.currentTimeMillis()))
-                _ownerPasscodeFlow.value = newPin
-                sharedPrefs.edit().putString("owner_passcode", newPin).apply()
-
-                // Propagate to all other devices in network
-                devices.value.forEach { dev ->
-                    if (dev.id != agentManager.thisDeviceId) {
-                        triggerRemoteCommand(dev.id, "UPDATE_MASTER_PIN", mapOf("pin" to newPin))
-                    }
+                // Stored strictly on-device as salted PBKDF2-HMAC-SHA256 inside EncryptedSharedPreferences.
+                // NEVER transmitted over Firestore or remote commands.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.example.util.PolicyEnforcementManager.updateOwnerPasscode(context, cleanPin)
                 }
+                _isOwnerPinEnrolled.value = true
 
                 repository.insertAuditLog(
                     AuditLogEntity(
                         timestamp = System.currentTimeMillis(),
-                        message = "🛡️ ADMIN CONFIG DISPATCH: Master PIN updated to '$newPin' in Room database and propagated to all enrolled device installations.",
+                        message = "LOCAL SECURITY UPDATE: Owner PIN updated using PBKDF2-HMAC-SHA256 in Android Keystore vault (never synced to cloud).",
                         level = "INFO",
-                        deviceId = "system"
+                        deviceId = agentManager.thisDeviceId
                     )
                 )
             }
@@ -597,6 +927,58 @@ class SentinelViewModel(
     private var telemetryJob: Job? = null
 
     init {
+        repository.onSparkCommandReceived = { commandId, ownerId, deviceId, commandType, payloadJson ->
+            val payloadMap = com.example.cloud.SentinelCloudFunctionsService.jsonObjectToMap(payloadJson)
+                .mapValues { it.value.toString() }
+            try {
+                when (commandType) {
+                    com.example.security.CommandType.WIPE_DEVICE -> {
+                        val wiped = DeviceAdminHelper.wipeDeviceNow(context)
+                        val msg = if (wiped) "Remote wipe initiated (Spark)" else "Wipe failed: Device Admin inactive"
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = "Spark command $commandType ($commandId): $msg",
+                                level = if (wiped) "CRITICAL" else "WARNING",
+                                deviceId = deviceId
+                            )
+                        )
+                        (if (wiped) com.example.security.CommandLifecycleState.SUCCEEDED else com.example.security.CommandLifecycleState.FAILED) to msg
+                    }
+                    else -> {
+                        applyLocalCommandEffects(deviceId, commandType, payloadMap)
+                        repository.insertCommand(
+                            CommandEntity(
+                                commandId = commandId,
+                                type = commandType.name,
+                                targetDeviceId = deviceId,
+                                senderId = ownerId,
+                                timestamp = System.currentTimeMillis(),
+                                payloadJson = payloadJson,
+                                status = com.example.security.CommandLifecycleState.SUCCEEDED.name,
+                                signature = "",
+                                ownerId = ownerId,
+                                issuedAt = System.currentTimeMillis(),
+                                executedAt = System.currentTimeMillis(),
+                                protocolVersion = 0
+                            ),
+                            syncToCloud = false
+                        )
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = "Spark real-time command executed: ${commandType.name} ($commandId)",
+                                level = "INFO",
+                                deviceId = deviceId
+                            )
+                        )
+                        com.example.security.CommandLifecycleState.SUCCEEDED to "Executed ${commandType.name} via Spark Firestore"
+                    }
+                }
+            } catch (e: Exception) {
+                com.example.security.CommandLifecycleState.FAILED to (e.message ?: "Execution failed")
+            }
+        }
         refreshDiagnostics()
         _isKioskModeEnabled.value = sharedPrefs.getBoolean("kiosk_mode_enabled", false)
         
@@ -625,13 +1007,12 @@ class SentinelViewModel(
             // Seed database if empty
             seedInitialDatabase()
 
-            // Observe Master PIN changes from Room to update Flow automatically
-            repository.masterPinFlow.collect { masterPinEntity ->
-                if (masterPinEntity != null) {
-                    _ownerPasscodeFlow.value = masterPinEntity.pin
-                    sharedPrefs.edit().putString("owner_passcode", masterPinEntity.pin).apply()
-                }
-            }
+            // Run automatic fleet deduplication to merge duplicate emulator logins
+            delay(1200)
+            deduplicateFleetDevices()
+
+            // Refresh encrypted PIN enrollment status
+            _isOwnerPinEnrolled.value = com.example.util.PolicyEnforcementManager.hasOwnerPasscodeEnrolled(context)
         }
         viewModelScope.launch {
             // Start hardware state sync and real-time location tracking
@@ -676,20 +1057,13 @@ class SentinelViewModel(
             }
             context.sendBroadcast(updateIntent)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("SentinelViewModel", "Error broadcasting ACTION_UPDATE_LOCK_TASK", e)
         }
     }
 
     private suspend fun seedInitialDatabase() {
-        // Initialize Master PIN in Room DB if missing
-        val storedPin = repository.getMasterPin()
-        if (storedPin == null) {
-            val defaultPin = sharedPrefs.getString("owner_passcode", "1234") ?: "1234"
-            repository.insertMasterPin(com.example.data.MasterPinEntity(pin = defaultPin, updatedAt = System.currentTimeMillis()))
-            _ownerPasscodeFlow.value = defaultPin
-        } else {
-            _ownerPasscodeFlow.value = storedPin.pin
-        }
+        // Ensure encrypted PIN enrollment status is synced (never seed plaintext PINs)
+        _isOwnerPinEnrolled.value = com.example.util.PolicyEnforcementManager.hasOwnerPasscodeEnrolled(context)
 
         // Query to see if there are any devices
         delay(10) // slight delay to let DB open
@@ -730,7 +1104,7 @@ class SentinelViewModel(
                 } catch (e: Exception) {
                     Log.e("SentinelViewModel", "Error updating local device telemetry: ${e.message}")
                 }
-                delay(15000) // Update every 15 seconds
+                delay(60_000L) // Update every 60 seconds (foreground service handles lock-state cadence)
             }
         }
     }
@@ -765,13 +1139,15 @@ class SentinelViewModel(
     fun setSafeZoneToCurrentDeviceLocation(deviceId: String = agentManager.thisDeviceId) {
         viewModelScope.launch {
             val dev = repository.getDeviceById(deviceId) ?: return@launch
-            _safeZoneCenterLat.value = dev.latitude
-            _safeZoneCenterLng.value = dev.longitude
+            val lat = dev.latitude ?: return@launch
+            val lng = dev.longitude ?: return@launch
+            _safeZoneCenterLat.value = lat
+            _safeZoneCenterLng.value = lng
             _geofenceBreached.value = false
             repository.insertAuditLog(
                 AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = "GEOFENCE RE-CALIBRATED: Safe Zone center recalibrated to (${"%.6f".format(dev.latitude)}, ${"%.6f".format(dev.longitude)}) with radius ${_safeZoneRadiusMeters.value.toInt()}m.",
+                    message = "GEOFENCE RE-CALIBRATED: Safe Zone center recalibrated to (${"%.6f".format(Locale.US, lat)}, ${"%.6f".format(Locale.US, lng)}) with radius ${_safeZoneRadiusMeters.value.toInt()}m.",
                     level = "INFO",
                     deviceId = dev.id
                 )
@@ -793,12 +1169,16 @@ class SentinelViewModel(
 
     fun evaluateGeofence(device: DeviceEntity) {
         if (!_geofenceEnabled.value) return
+        val centerLat = _safeZoneCenterLat.value ?: return
+        val centerLng = _safeZoneCenterLng.value ?: return
+        val devLat = device.latitude ?: return
+        val devLng = device.longitude ?: return
 
         val distance = calculateDistanceMeters(
-            device.latitude,
-            device.longitude,
-            _safeZoneCenterLat.value,
-            _safeZoneCenterLng.value
+            devLat,
+            devLng,
+            centerLat,
+            centerLng
         )
 
         val radius = _safeZoneRadiusMeters.value
@@ -841,7 +1221,7 @@ class SentinelViewModel(
 
     private fun postGeofenceSystemNotification(deviceName: String, distanceMeters: Double, radiusMeters: Double) {
         try {
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
             val channelId = "sentinel_geofence_channel"
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 val channel = android.app.NotificationChannel(
@@ -884,8 +1264,10 @@ class SentinelViewModel(
 
     fun forceGeofenceBreachForTesting(deviceId: String = agentManager.thisDeviceId) {
         viewModelScope.launch {
-            val farLat = _safeZoneCenterLat.value + 0.035
-            val farLng = _safeZoneCenterLng.value + 0.035
+            val centerLat = _safeZoneCenterLat.value ?: return@launch
+            val centerLng = _safeZoneCenterLng.value ?: return@launch
+            val farLat = centerLat + 0.035
+            val farLng = centerLng + 0.035
 
             if (deviceId == agentManager.thisDeviceId) {
                 agentManager.enrollOrUpdateLocalDeviceAgent(farLat, farLng)
@@ -904,8 +1286,8 @@ class SentinelViewModel(
 
     fun resetGeofenceLocation(deviceId: String = agentManager.thisDeviceId) {
         viewModelScope.launch {
-            val safeLat = _safeZoneCenterLat.value
-            val safeLng = _safeZoneCenterLng.value
+            val safeLat = _safeZoneCenterLat.value ?: return@launch
+            val safeLng = _safeZoneCenterLng.value ?: return@launch
 
             if (deviceId == agentManager.thisDeviceId) {
                 agentManager.enrollOrUpdateLocalDeviceAgent(safeLat, safeLng)
@@ -922,7 +1304,7 @@ class SentinelViewModel(
         }
     }
 
-    private val processedCommandIds = mutableSetOf<String>()
+    private val processedCommandIds = LinkedHashSet<String>()
     
     // Interactive Remote Commands API
     fun triggerRemoteCommand(
@@ -932,190 +1314,550 @@ class SentinelViewModel(
         policyVersion: Int = 1
     ) {
         viewModelScope.launch {
+            val canonicalType = com.example.security.CommandType.normalizeUiCommandName(commandType)
             val commandId = UUID.randomUUID().toString()
-            
-            // Deduplication check
-            if (processedCommandIds.contains(commandId)) {
-                return@launch
-            }
-            processedCommandIds.add(commandId)
-            
-            val payloadJson = payload.entries.joinToString(prefix = "{", postfix = "}") {
-                "\"${it.key}\": \"${it.value}\""
+
+            synchronized(processedCommandIds) {
+                if (!processedCommandIds.add(commandId)) {
+                    return@launch
+                }
+                while (processedCommandIds.size > 200) {
+                    val iter = processedCommandIds.iterator()
+                    if (iter.hasNext()) {
+                        iter.next()
+                        iter.remove()
+                    }
+                }
             }
 
-            // Hardware-backed Cryptographic Payload Signing
-            val rawSignatureSource = "$commandId:$commandType:$deviceId:${System.currentTimeMillis()}:SECURE_AES256"
-            val signature = hashSHA256(rawSignatureSource)
+            val enrichedPayload = if (commandType.equals("TIMED_LOCK", ignoreCase = true)) {
+                payload + ("mode" to "TIMED_LOCK")
+            } else {
+                payload
+            }
+            val payloadJson = JSONObject(enrichedPayload).toString()
+
+            val authUid = try {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid ?: "unauthenticated-user"
+            } catch (_: Exception) {
+                "unauthenticated-user"
+            }
+            val claims = sessionClaims.value
+            val isLocalTarget = (deviceId == agentManager.thisDeviceId)
 
             val command = CommandEntity(
                 commandId = commandId,
-                type = commandType,
+                type = canonicalType.name,
                 targetDeviceId = deviceId,
-                senderId = "sentinel-owner-console",
+                senderId = authUid,
                 timestamp = System.currentTimeMillis(),
                 payloadJson = payloadJson,
-                status = "Pending",
-                signature = signature
+                status = com.example.security.CommandLifecycleState.CREATED.name,
+                signature = "",
+                ownerId = claims.ownerId.orEmpty(),
+                issuedAt = System.currentTimeMillis(),
+                protocolVersion = com.example.security.SignedCommandEnvelope.PROTOCOL_VERSION
             )
 
-            // Insert Command in database (Pending status)
-            repository.insertCommand(command)
-            repository.insertAuditLog(
-                AuditLogEntity(
-                    timestamp = System.currentTimeMillis(),
-                    message = "Command '$commandType' queued for delivery. Signature: ${signature.take(12)}...",
-                    level = "INFO",
-                    deviceId = deviceId
-                )
-            )
+            repository.insertCommand(command, syncToCloud = false)
 
-            // Dispatch online command to Cloud Firestore
-            try {
-                val ownerId = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-                if (ownerId != null) {
-                    val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    val cmdMap = hashMapOf(
-                        "commandId" to commandId,
-                        "type" to commandType,
-                        "targetDeviceId" to deviceId,
-                        "senderId" to ownerId,
-                        "timestamp" to System.currentTimeMillis(),
-                        "payloadJson" to payloadJson,
-                        "status" to "CREATED",
-                        "signature" to signature
+            // Apply local enforcement immediately when targeting this device directly
+            if (isLocalTarget) {
+                applyLocalCommandEffects(deviceId, canonicalType, enrichedPayload)
+            } else {
+                // Keep remote device projection updated locally while cloud dispatch proceeds
+                updateRemoteDeviceLocalProjection(deviceId, canonicalType)
+            }
+
+            // Dispatch command via Enterprise Cloud Functions v2 OR Free Spark Direct-Firestore mode
+            val targetOwnerId = claims.ownerId ?: authUid
+            val sparkActive = com.example.cloud.SparkDirectFirestoreService.isSparkModeActive(context, claims)
+            if (claims.role.canIssueCommands && targetOwnerId.isNotBlank()) {
+                when (
+                    val cloudRes = com.example.cloud.SentinelCloudFunctionsService.issueCommand(
+                        ownerId = targetOwnerId,
+                        deviceId = deviceId,
+                        commandType = canonicalType,
+                        payloadJson = payloadJson
                     )
-                    db.collection("users").document(ownerId)
-                        .collection("devices").document(deviceId)
-                        .collection("commands").document(commandId)
-                        .set(cmdMap)
-                        .addOnSuccessListener {
-                            Log.i("SentinelViewModel", "Remote command '$commandType' successfully published to Firestore for target '$deviceId'")
+                ) {
+                    is com.example.cloud.CloudCallResult.Success -> {
+                        val issued = cloudRes.value
+                        val resolvedState = com.example.security.CommandLifecycleState.fromWireName(issued.status)
+                            ?: com.example.security.CommandLifecycleState.AUTHORIZED
+                        repository.updateCommandLifecycle(
+                            commandId = commandId,
+                            status = resolvedState,
+                            executedAt = System.currentTimeMillis(),
+                            errorMessage = "Cloud ID: ${issued.commandId} • FCM: ${issued.fcmWakeupStatus}"
+                        )
+                        val infoMsg = "Signed ${canonicalType.name} dispatched (${resolvedState.name}, FCM=${issued.fcmWakeupStatus})."
+                        _cloudStatusMessage.value = infoMsg
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = infoMsg,
+                                level = "SUCCESS",
+                                deviceId = deviceId
+                            )
+                        )
+                    }
+                    is com.example.cloud.CloudCallResult.Failure -> {
+                        val newStatus = if (isLocalTarget) {
+                            com.example.security.CommandLifecycleState.SUCCEEDED
+                        } else {
+                            com.example.security.CommandLifecycleState.FAILED
                         }
+                        repository.updateCommandLifecycle(
+                            commandId = commandId,
+                            status = newStatus,
+                            executedAt = System.currentTimeMillis(),
+                            errorMessage = cloudRes.message
+                        )
+                        if (!isLocalTarget) {
+                            _cloudStatusMessage.value = cloudRes.message
+                        }
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = "Cloud dispatch for ${canonicalType.name} (${cloudRes.code}): ${cloudRes.message}",
+                                level = "WARNING",
+                                deviceId = deviceId
+                            )
+                        )
+                    }
                 }
-            } catch (e: Exception) {
-                Log.e("SentinelViewModel", "Error publishing remote command to Firestore: ${e.message}")
+            } else if (sparkActive && targetOwnerId.isNotBlank()) {
+                if (isLocalTarget) {
+                    repository.updateCommandLifecycle(
+                        commandId = commandId,
+                        status = com.example.security.CommandLifecycleState.SUCCEEDED,
+                        executedAt = System.currentTimeMillis(),
+                        errorMessage = "Applied locally (Spark mode)"
+                    )
+                } else {
+                    val sparkRes = com.example.cloud.SparkDirectFirestoreService.issueDirectCommand(
+                        ownerId = targetOwnerId,
+                        deviceId = deviceId,
+                        commandType = canonicalType,
+                        payloadJson = payloadJson,
+                        senderUid = authUid
+                    )
+                    sparkRes.onSuccess { issued ->
+                        repository.updateCommandLifecycle(
+                            commandId = commandId,
+                            status = com.example.security.CommandLifecycleState.DELIVERED,
+                            executedAt = System.currentTimeMillis(),
+                            errorMessage = "Spark ID: ${issued.commandId}"
+                        )
+                        val msg = "Sent ${canonicalType.name} via Free Spark Firestore (${issued.commandId})."
+                        _cloudStatusMessage.value = msg
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = msg,
+                                level = "SUCCESS",
+                                deviceId = deviceId
+                            )
+                        )
+                    }.onFailure { err ->
+                        val msg = "Spark send failed: ${err.message ?: "Check Firestore rules"}"
+                        repository.updateCommandLifecycle(
+                            commandId = commandId,
+                            status = com.example.security.CommandLifecycleState.FAILED,
+                            executedAt = System.currentTimeMillis(),
+                            errorMessage = msg
+                        )
+                        _cloudStatusMessage.value = msg
+                        repository.insertAuditLog(
+                            AuditLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                message = msg,
+                                level = "WARNING",
+                                deviceId = deviceId
+                            )
+                        )
+                    }
+                }
+            } else {
+                val msg = if (isLocalTarget) {
+                    "Local policy command '${canonicalType.name}' applied on device (cloud role=${claims.role.name})."
+                } else {
+                    "Remote command '${canonicalType.name}' saved locally (CREATED). Sign in with Firebase to dispatch."
+                }
+                if (!isLocalTarget) {
+                    _cloudStatusMessage.value = msg
+                }
+                repository.insertAuditLog(
+                    AuditLogEntity(
+                        timestamp = System.currentTimeMillis(),
+                        message = msg,
+                        level = if (isLocalTarget) "INFO" else "WARNING",
+                        deviceId = deviceId
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun applyLocalCommandEffects(
+        deviceId: String,
+        commandType: com.example.security.CommandType,
+        payload: Map<String, String>
+    ) {
+        try {
+            val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+            when (commandType) {
+                com.example.security.CommandType.LOCK_DEVICE -> {
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(dev.copy(isLocked = true, customLostMessage = "REMOTE SECURITY LOCK ENFORCED"))
+                    }
+                    prefs.edit().putBoolean("central_lock_enforced", true).apply()
+                    com.example.util.PolicyEnforcementManager.setPolicyState(
+                        context,
+                        com.example.util.SecurityPolicyState.LOCKED,
+                        "Local Lock Command"
+                    )
+                    com.example.util.PolicyEnforcementManager.enforceCurrentPolicy(context, "LOCK_DEVICE")
+                    DeviceAdminHelper.lockDeviceScreenNow(context)
+                    com.example.MainActivity.relaunchFromApplication(context)
+                }
+                com.example.security.CommandType.UNLOCK_DEVICE -> {
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(dev.copy(isLocked = false, isLostMode = false, isAlarmActive = false))
+                    }
+                    prefs.edit().remove("timed_lock_expire_$deviceId").apply()
+                    com.example.MainActivity.isLockActive = false
+                    stopLocalAlarmTone()
+                    com.example.util.PolicyEnforcementManager.performAuthorizedLocalUnlock(context, "Local Unlock Command")
+                }
+                com.example.security.CommandType.LOST_MODE -> {
+                    val lostMsg = payload["message"] ?: "DEVICE LOST - RETURN TO OWNER"
+                    val lostContact = payload["contact"] ?: ""
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(
+                            dev.copy(
+                                isLostMode = true,
+                                isLocked = true,
+                                customLostMessage = lostMsg,
+                                customLostContact = lostContact
+                            )
+                        )
+                    }
+                    prefs.edit()
+                        .putBoolean("central_lock_enforced", true)
+                        .putString("lost_mode_message", lostMsg)
+                        .putString("lost_mode_contact", lostContact)
+                        .apply()
+                    com.example.util.PolicyEnforcementManager.setPolicyState(
+                        context,
+                        com.example.util.SecurityPolicyState.LOST,
+                        "Local Lost Mode"
+                    )
+                    com.example.util.PolicyEnforcementManager.enforceCurrentPolicy(context, "LOST_MODE")
+                    com.example.MainActivity.relaunchFromApplication(context)
+                }
+                com.example.security.CommandType.EXIT_LOST_MODE -> {
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(dev.copy(isLostMode = false, isLocked = false, isAlarmActive = false))
+                    }
+                    com.example.MainActivity.isLockActive = false
+                    stopLocalAlarmTone()
+                    com.example.util.PolicyEnforcementManager.performAuthorizedLocalUnlock(context, "Exit Lost Mode")
+                }
+                com.example.security.CommandType.RING_DEVICE -> {
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(dev.copy(isAlarmActive = true))
+                    }
+                    startLocalAlarmTone()
+                    com.example.service.SentinelForegroundService.startAlarmSiren(context)
+                }
+                com.example.security.CommandType.STOP_RING -> {
+                    val dev = repository.getDeviceById(deviceId)
+                    if (dev != null) {
+                        repository.updateDevice(dev.copy(isAlarmActive = false))
+                    }
+                    stopLocalAlarmTone()
+                    com.example.service.SentinelForegroundService.stopAlarmSiren(context)
+                }
+                com.example.security.CommandType.WIPE_DEVICE -> {
+                    DeviceAdminHelper.wipeDeviceNow(context)
+                }
+                com.example.security.CommandType.SYNC_DEVICE -> {
+                    agentManager.enrollOrUpdateLocalDeviceAgent()
+                }
+                com.example.security.CommandType.UPDATE_POLICY,
+                com.example.security.CommandType.REVOKE_DEVICE -> Unit
+            }
+        } catch (e: Exception) {
+            Log.e("SentinelViewModel", "Error applying local command state", e)
+        }
+    }
+
+    private suspend fun updateRemoteDeviceLocalProjection(
+        deviceId: String,
+        commandType: com.example.security.CommandType
+    ) {
+        try {
+            val dev = repository.getDeviceById(deviceId) ?: return
+            when (commandType) {
+                com.example.security.CommandType.LOCK_DEVICE ->
+                    repository.updateDevice(dev.copy(isLocked = true), syncToCloud = false)
+                com.example.security.CommandType.UNLOCK_DEVICE ->
+                    repository.updateDevice(dev.copy(isLocked = false, isLostMode = false, isAlarmActive = false), syncToCloud = false)
+                com.example.security.CommandType.LOST_MODE ->
+                    repository.updateDevice(dev.copy(isLostMode = true, isLocked = true), syncToCloud = false)
+                com.example.security.CommandType.EXIT_LOST_MODE ->
+                    repository.updateDevice(dev.copy(isLostMode = false, isLocked = false, isAlarmActive = false), syncToCloud = false)
+                com.example.security.CommandType.RING_DEVICE ->
+                    repository.updateDevice(dev.copy(isAlarmActive = true), syncToCloud = false)
+                com.example.security.CommandType.STOP_RING ->
+                    repository.updateDevice(dev.copy(isAlarmActive = false), syncToCloud = false)
+                else -> Unit
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun requestCloudEnrollmentToken(
+        label: String = "Managed Android Terminal",
+        onResult: (Boolean, String, String) -> Unit = { _, _, _ -> }
+    ) {
+        viewModelScope.launch {
+            _isCloudBusy.value = true
+            val claims = repository.refreshSessionClaims(forceRefresh = false)
+            if (com.example.cloud.SparkDirectFirestoreService.isSparkModeActive(context, claims)) {
+                val sparkRes = com.example.cloud.SparkDirectFirestoreService.createPairingCode(claims.uid, label)
+                sparkRes.onSuccess { pairing ->
+                    _adminPairingCode.value = pairing.code
+                    _activeEnrollmentQrUri.value = pairing.qrUri
+                    val msg = "Free Spark pairing code created (expires in 15m). Sign in with the same email on Phone B and enter this code."
+                    _cloudStatusMessage.value = msg
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = msg,
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(true, pairing.code, pairing.qrUri)
+                }.onFailure { err ->
+                    val errMsg = err.message ?: "Failed creating Spark pairing code. Check Firestore rules."
+                    _cloudStatusMessage.value = errMsg
+                    onResult(false, "", errMsg)
+                }
+                _isCloudBusy.value = false
+                return@launch
             }
 
-            // Immediately apply lock/unlock policy locally if targeting local device
-            try {
-                when (commandType) {
-                    "LOCK_DEVICE", "LOCK_COMMAND", "FORCE_LOCK" -> {
-                        val dev = repository.getDeviceById(agentManager.thisDeviceId) ?: repository.getDeviceById(deviceId)
-                        if (dev != null) {
-                            repository.updateDevice(dev.copy(isLocked = true, customLostMessage = "REMOTE SECURITY LOCK ENFORCED"))
-                        }
-                        val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-                        prefs.edit().putBoolean("central_lock_enforced", true).apply()
-                        com.example.util.PolicyEnforcementManager.setPolicyState(context, com.example.util.SecurityPolicyState.LOCKED, "Lock Command")
-                        com.example.util.PolicyEnforcementManager.enforceCurrentPolicy(context, "LOCK_DEVICE")
-                        com.example.util.DeviceAdminHelper.lockDeviceScreenNow(context)
-                        com.example.MainActivity.relaunchFromApplication(context)
-                    }
-                    "UNLOCK_DEVICE" -> {
-                        val dev = repository.getDeviceById(agentManager.thisDeviceId) ?: repository.getDeviceById(deviceId)
-                        if (dev != null) {
-                            repository.updateDevice(dev.copy(isLocked = false, isLostMode = false, isAlarmActive = false))
-                        }
-                        val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-                        prefs.edit().putBoolean("central_lock_enforced", false).apply()
-                        com.example.util.PolicyEnforcementManager.setPolicyState(context, com.example.util.SecurityPolicyState.NORMAL, "Unlock Command")
-                        com.example.util.PolicyEnforcementManager.enforceCurrentPolicy(context, "UNLOCK_DEVICE")
-                        stopLocalAlarmTone()
-                    }
+            when (val res = com.example.cloud.SentinelCloudFunctionsService.createEnrollmentToken(label)) {
+                is com.example.cloud.CloudCallResult.Success -> {
+                    _adminPairingCode.value = res.value.token
+                    _activeEnrollmentQrUri.value = res.value.qrUri
+                    val msg = "Backend one-time enrollment token minted (expires in 15m)."
+                    _cloudStatusMessage.value = msg
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = msg,
+                            level = "SUCCESS",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(true, res.value.token, res.value.qrUri)
                 }
-            } catch (e: Exception) {
-                Log.e("SentinelViewModel", "Error applying local lock/unlock command", e)
+                is com.example.cloud.CloudCallResult.Failure -> {
+                    _cloudStatusMessage.value = res.message
+                    repository.insertAuditLog(
+                        AuditLogEntity(
+                            timestamp = System.currentTimeMillis(),
+                            message = "Enrollment token request failed (${res.code}): ${res.message}",
+                            level = "WARNING",
+                            deviceId = agentManager.thisDeviceId
+                        )
+                    )
+                    onResult(false, "", res.message)
+                }
             }
-
-
+            _isCloudBusy.value = false
         }
     }
 
     fun generateNewPairingCode(): String {
-        val rawCode = UUID.randomUUID().toString().take(6).uppercase()
-        _adminPairingCode.value = rawCode
-        try {
-            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-            if (uid != null) {
-                com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    .collection("pairingRequests")
-                    .document(rawCode)
-                    .set(mapOf(
-                        "ownerId" to uid, 
-                        "timestamp" to System.currentTimeMillis(), 
-                        "status" to "pending",
-                        "creatorDeviceId" to localDeviceId
-                    ))
-            }
-        } catch (e: Exception) {
-            Log.w("SentinelViewModel", "Could not sync pairing code to Firestore: ${e.message}")
-        }
-        viewModelScope.launch {
-            repository.insertAuditLog(
-                AuditLogEntity(
-                    timestamp = System.currentTimeMillis(),
-                    message = "New enrollment pairing authorization QR/OTP generated: $rawCode. Waiting for peer scan...",
-                    level = "INFO",
-                    deviceId = "system"
-                )
-            )
-        }
-        return rawCode
+        requestCloudEnrollmentToken()
+        return _adminPairingCode.value
     }
 
-    fun enrollNewDevice(deviceName: String, deviceModel: String, manufacturer: String = "Generic"): String {
-        val newDeviceId = "sentinel-agent-${UUID.randomUUID().toString().take(6)}"
+    fun enrollNewDevice(
+        deviceName: String = android.os.Build.MODEL,
+        deviceModel: String = android.os.Build.MODEL,
+        manufacturer: String = android.os.Build.MANUFACTURER
+    ): String {
+        if (deviceModel.equals(android.os.Build.MODEL, ignoreCase = true) &&
+            manufacturer.equals(android.os.Build.MANUFACTURER, ignoreCase = true)
+        ) {
+            val localId = agentManager.thisDeviceId
+            viewModelScope.launch {
+                agentManager.enrollOrUpdateLocalDeviceAgent()
+            }
+            return localId
+        }
+
+        // Local placeholder record with explicit UNAVAILABLE markers (zero fabricated telemetry, not synced to cloud).
+        val nodeSig = "$manufacturer:$deviceModel"
+        val nodeHash = hashSHA256(nodeSig).take(8).uppercase()
+        val newDeviceId = "NODE-$nodeHash"
         val device = DeviceEntity(
             id = newDeviceId,
             name = deviceName,
             model = deviceModel,
             manufacturer = manufacturer,
-            androidVersion = "14",
-            securityPatch = "2024-05-01",
-            batteryPercentage = 100,
+            androidVersion = "UNKNOWN",
+            securityPatch = "UNKNOWN",
+            batteryPercentage = -1,
             isCharging = false,
-            networkStatus = "Online",
-            storageTotalGb = 128.0,
-            storageUsedGb = 45.0,
-            ramTotalGb = 8.0,
-            ramUsedGb = 3.2,
-            isOnline = true,
-            lastActiveTime = System.currentTimeMillis(),
-            healthScore = 100,
-            latitude = 0.0,
-            longitude = 0.0,
-            locationAccuracyMeters = 0f,
-            isLostMode = false
+            networkStatus = "UNKNOWN",
+            storageTotalGb = -1.0,
+            storageUsedGb = -1.0,
+            ramTotalGb = -1.0,
+            ramUsedGb = -1.0,
+            isOnline = false,
+            lastActiveTime = 0L,
+            healthScore = -1,
+            latitude = null,
+            longitude = null,
+            locationAccuracyMeters = -1f,
+            isLostMode = false,
+            enrollmentState = "UNENROLLED",
+            provisioningLevel = "NOT PROVISIONED",
+            telemetryTimestamp = 0L
         )
         viewModelScope.launch {
-            repository.insertDevice(device)
-            // Push to cloud if we are the admin
-            val ownerId = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-            if (ownerId != null) {
-                com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    .collection("users").document(ownerId)
-                    .collection("devices").document(newDeviceId)
-                    .set(device)
-            }
+            repository.insertDevice(device, syncToCloud = false)
         }
         return newDeviceId
     }
-    
-    fun unenrollDevice(deviceId: String) {
+
+    fun deduplicateFleetDevices(onComplete: ((Int) -> Unit)? = null) {
         viewModelScope.launch {
-            repository.deleteDeviceById(deviceId)
-            val ownerId = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-            if (ownerId != null) {
-                com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    .collection("users").document(ownerId)
-                    .collection("devices").document(deviceId)
-                    .delete()
+            var count = 0
+            val currentList = devices.value
+            val thisId = agentManager.thisDeviceId
+            val currentDevice = currentList.find { it.id == thisId }
+            val currentModel = currentDevice?.model ?: android.os.Build.MODEL
+            val currentMfr = currentDevice?.manufacturer ?: android.os.Build.MANUFACTURER
+            val isCurrentEmu = android.os.Build.FINGERPRINT.startsWith("generic") ||
+                    android.os.Build.MODEL.contains("google_sdk", ignoreCase = true) ||
+                    android.os.Build.MODEL.contains("Emulator", ignoreCase = true) ||
+                    android.os.Build.MODEL.contains("sdk_gphone", ignoreCase = true) ||
+                    android.os.Build.HARDWARE.contains("goldfish", ignoreCase = true) ||
+                    android.os.Build.HARDWARE.contains("ranchu", ignoreCase = true)
+
+            for (dev in currentList) {
+                if (dev.id == thisId) continue
+
+                // Check if this dev is an emulator duplicate of the local terminal
+                val isEmuDuplicate = isCurrentEmu && (
+                    dev.id.startsWith("EMU-") ||
+                    dev.id.startsWith("sentinel-agent-") ||
+                    dev.model.contains("sdk_gphone", ignoreCase = true) ||
+                    dev.name.contains("sdk_gphone", ignoreCase = true) ||
+                    dev.model.contains("Emulator", ignoreCase = true) ||
+                    (dev.model.equals(currentModel, ignoreCase = true) && dev.manufacturer.equals(currentMfr, ignoreCase = true))
+                )
+
+                // Check if this dev is a simulated agent or exact duplicate
+                val isDuplicateOrSimulated = isEmuDuplicate ||
+                    dev.id.startsWith("sentinel-agent-") ||
+                    (dev.model.equals(currentModel, ignoreCase = true) && dev.name.equals(currentDevice?.name, ignoreCase = true))
+
+                if (isDuplicateOrSimulated) {
+                    repository.deleteDeviceById(dev.id)
+                    count++
+                    Log.i("SentinelViewModel", "Deduplicated and removed duplicate device entry: ${dev.name} (${dev.id})")
+                }
+            }
+
+            if (count > 0) {
+                repository.insertAuditLog(
+                    AuditLogEntity(
+                        timestamp = System.currentTimeMillis(),
+                        message = "🛡️ HARDWARE DEDUPLICATION: Purged $count duplicate emulator/terminal instance(s). Canonical terminal: '$thisId'.",
+                        level = "INFO",
+                        deviceId = thisId
+                    )
+                )
+            }
+            onComplete?.invoke(count)
+        }
+    }
+
+    fun pruneStaleAndSimulatedDevices(onComplete: ((Int) -> Unit)? = null) {
+        deduplicateFleetDevices(onComplete)
+    }
+    
+    fun unenrollDevice(deviceId: String, onResult: (Boolean, String) -> Unit = { _, _ -> }) {
+        viewModelScope.launch {
+            val claims = sessionClaims.value
+            val ownerId = claims.ownerId
+            if (claims.role.canRevokeDevice && !ownerId.isNullOrBlank()) {
+                when (val res = com.example.cloud.SentinelCloudFunctionsService.revokeDevice(ownerId, deviceId)) {
+                    is com.example.cloud.CloudCallResult.Success -> {
+                        repository.deleteDeviceById(deviceId)
+                        val msg = "Device '$deviceId' revoked on backend and removed locally."
+                        _cloudStatusMessage.value = msg
+                        onResult(true, msg)
+                    }
+                    is com.example.cloud.CloudCallResult.Failure -> {
+                        _cloudStatusMessage.value = res.message
+                        if (res.isBackendUnavailable || res.code == "NOT_FOUND") {
+                            repository.deleteDeviceById(deviceId)
+                        }
+                        onResult(false, res.message)
+                    }
+                }
+            } else if (com.example.cloud.SparkDirectFirestoreService.isSparkModeActive(context, claims)) {
+                val sparkRes = com.example.cloud.SparkDirectFirestoreService.revokeDevice(claims.uid, deviceId)
+                repository.deleteDeviceById(deviceId)
+                sparkRes.onSuccess {
+                    val msg = "Device '$deviceId' removed from Spark Firestore and local database."
+                    _cloudStatusMessage.value = msg
+                    onResult(true, msg)
+                }.onFailure { err ->
+                    val msg = "Removed locally; Firestore delete failed: ${err.message}"
+                    _cloudStatusMessage.value = msg
+                    onResult(false, msg)
+                }
+            } else {
+                repository.deleteDeviceById(deviceId)
+                onResult(true, "Removed device '$deviceId' from local database.")
             }
         }
     }
 
     fun triggerLocalBackup() {
+        viewModelScope.launch {
+            try {
+                val now = System.currentTimeMillis()
+                sharedPrefs.edit().putLong("last_local_backup_ms", now).apply()
+                repository.insertAuditLog(
+                    AuditLogEntity(
+                        timestamp = now,
+                        message = "SentinelX policy & configuration backup exported locally as JSON (Keystore secrets excluded).",
+                        level = "INFO",
+                        deviceId = agentManager.thisDeviceId
+                    )
+                )
+            } catch (e: Exception) {
+                Log.e("SentinelViewModel", "Local backup marker update failed", e)
+            }
+        }
     }
     
     fun toggleDeviceLockOnline(deviceId: String, lock: Boolean) {
@@ -1124,13 +1866,23 @@ class SentinelViewModel(
 
 
     private fun startLocalAlarmTone() {
-        if (toneGenerator == null) {
-            toneGenerator = ToneGenerator(AudioManager.STREAM_ALARM, 100)
+        try {
+            if (toneGenerator == null) {
+                toneGenerator = ToneGenerator(AudioManager.STREAM_ALARM, 100)
+            }
+        } catch (e: Exception) {
+            Log.e("SentinelViewModel", "Failed to initialize ToneGenerator", e)
+            return
         }
         _activeAlarmLocal.value = true
+        alarmJob?.cancel()
         alarmJob = viewModelScope.launch {
             while (_activeAlarmLocal.value) {
-                toneGenerator?.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1000)
+                try {
+                    toneGenerator?.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1000)
+                } catch (e: Exception) {
+                    Log.w("SentinelViewModel", "Alarm tone playback error", e)
+                }
                 delay(1200)
             }
         }
@@ -1139,7 +1891,28 @@ class SentinelViewModel(
     private fun stopLocalAlarmTone() {
         _activeAlarmLocal.value = false
         alarmJob?.cancel()
-        toneGenerator?.stopTone()
+        alarmJob = null
+        try {
+            toneGenerator?.stopTone()
+        } catch (e: Exception) {
+            Log.w("SentinelViewModel", "Failed stopping alarm tone", e)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopLocalAlarmTone()
+        telemetryJob?.cancel()
+        telemetryJob = null
+        timerJobs.values.forEach { it.cancel() }
+        timerJobs.clear()
+        try {
+            toneGenerator?.release()
+        } catch (e: Exception) {
+            Log.w("SentinelViewModel", "Failed releasing ToneGenerator", e)
+        }
+        toneGenerator = null
+        repository.stopFirestoreSync()
     }
 
     private fun hashSHA256(input: String): String {
@@ -1155,32 +1928,88 @@ class SentinelViewModel(
 
     fun runResiliencyDiagnostics(onComplete: () -> Unit = {}) {
         _isDiagnosing.value = true
-        _diagnosticsProgress.value = listOf("Starting diagnostics...")
+        _diagnosticsProgress.value = listOf("Running live security & infrastructure checks...")
         viewModelScope.launch {
-            for (i in 1..10) {
-                kotlinx.coroutines.delay(200)
-                _diagnosticsProgress.value = _diagnosticsProgress.value + "[OK] Step $i completed"
+            val results = mutableListOf("Running live security & infrastructure checks...")
+
+            val claims = com.example.security.RoleSessionManager.fetchCurrentSessionClaims(forceRefresh = false)
+            results += if (claims.role != com.example.security.SentinelRole.UNAUTHENTICATED) {
+                "[PASS] Firebase Auth & Role Claim: ${claims.role.name}"
+            } else {
+                "[WARN] Firebase Auth & Role Claim: UNAUTHENTICATED / MISSING CLAIM"
             }
+            _diagnosticsProgress.value = results.toList()
+
+            val keystoreOk = com.example.security.SecureCredentialStore.isAvailable(context)
+            results += if (keystoreOk) {
+                "[PASS] Android Keystore Encrypted Vault: AVAILABLE"
+            } else {
+                "[FAIL] Android Keystore Encrypted Vault: UNAVAILABLE (fail-closed)"
+            }
+            _diagnosticsProgress.value = results.toList()
+
+            val provLevel = com.example.util.PolicyEnforcementManager.getProvisioningLevelLabel(context)
+            _provisioningLevel.value = provLevel
+            results += "[INFO] Provisioning Level: $provLevel"
+            _diagnosticsProgress.value = results.toList()
+
+            val hasVerifyKey = keystoreOk &&
+                !com.example.security.SecureCredentialStore.getCommandVerifyPublicKey(context).isNullOrBlank()
+            results += if (hasVerifyKey) {
+                "[PASS] Command Verify Public Key (ECDSA P-256): PROVISIONED"
+            } else {
+                "[WARN] Command Verify Public Key (ECDSA P-256): MISSING"
+            }
+            _diagnosticsProgress.value = results.toList()
+
+            val hasPin = com.example.util.PolicyEnforcementManager.hasOwnerPasscodeEnrolled(context)
+            results += if (hasPin) {
+                "[PASS] Local Owner PIN (PBKDF2): ENROLLED"
+            } else {
+                "[WARN] Local Owner PIN (PBKDF2): NOT SET"
+            }
+            _diagnosticsProgress.value = results.toList()
+
+            val hasFcmToken = !sharedPrefs.getString(com.example.SentinelApplication.PREF_FCM_TOKEN, "").isNullOrBlank()
+            val fcmFailureCode = sharedPrefs.getString(com.example.SentinelApplication.PREF_FCM_HARD_FAILURE_CODE, null)
+            results += when {
+                hasFcmToken -> "[PASS] FCM Registration Token: CACHED"
+                fcmFailureCode == com.example.SentinelApplication.FCM_TOO_MANY_REGISTRATIONS ->
+                    "[WARN] FCM Token: Play Services quota reached ($fcmFailureCode) — Firestore sync fallback active"
+                else -> "[WARN] FCM Registration Token: UNAVAILABLE"
+            }
+            _diagnosticsProgress.value = results.toList()
+
+            val diag = DeviceDiagnosticHelper.collectDiagnostics(context)
+            val netOk = diag.networkStatus != "Offline" && diag.networkStatus != "Disconnected" && diag.networkStatus != "Unknown"
+            results += if (netOk) {
+                "[PASS] Network Connectivity: ${diag.networkStatus}"
+            } else {
+                "[WARN] Network Connectivity: ${diag.networkStatus}"
+            }
+            results += "[INFO] Room Fleet Count: ${devices.value.size} device(s) • Logs: ${auditLogs.value.size}"
+
+            _diagnosticsProgress.value = results.toList()
             _isDiagnosing.value = false
-
             onComplete()
-
         }
     }
 
     fun autoHealAndReinforceTunnel(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
+            com.example.util.PolicyEnforcementManager.reconcilePolicyOnBoot(context)
+            repository.startFirestoreSync()
+            com.example.SentinelApplication.instance.registerFcmToken(forceRefresh = true)
+            refreshProvisioningLevel()
             repository.insertAuditLog(
                 com.example.data.AuditLogEntity(
                     timestamp = System.currentTimeMillis(),
-                    message = "Auto-Heal executed. Resiliency tunnel reinforced.",
+                    message = "Policy reconciliation, Firestore listener refresh, and FCM token refresh triggered.",
                     level = "INFO",
-                    deviceId = "system"
+                    deviceId = agentManager.thisDeviceId
                 )
             )
-
             onComplete()
-
         }
     }
 

@@ -2,13 +2,16 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.security.CommandLifecycleState
+import com.example.security.SecureCredentialStore
 import com.example.util.AuthenticatedRemoteCommand
-import com.example.util.CommandLifecycleState
+import com.example.util.DeviceAdminHelper
 import com.example.util.PolicyEnforcementManager
 import com.example.util.SecurityPolicyState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -16,6 +19,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -29,10 +33,21 @@ class PolicyEnforcementTest {
     @Before
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
-        context.getSharedPreferences("sentinel_policy_state", Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .apply()
+        val testPrefs = context.getSharedPreferences("test_vault_policy", Context.MODE_PRIVATE)
+        testPrefs.edit().clear().commit()
+        SecureCredentialStore.installTestPreferences(testPrefs)
+
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager
+        val shadowDpm = Shadows.shadowOf(dpm)
+        shadowDpm.setActiveAdmin(DeviceAdminHelper.getAdminComponentName(context))
+
+        PolicyEnforcementManager.simulateDpmFailure = false
+    }
+
+    @After
+    fun tearDown() {
+        PolicyEnforcementManager.simulateDpmFailure = false
+        SecureCredentialStore.installTestPreferences(null)
     }
 
     @Test
@@ -68,7 +83,7 @@ class PolicyEnforcementTest {
     }
 
     @Test
-    fun `executeAuthenticatedCommand LOCK command transitions state to LOCKED and returns ACKNOWLEDGED`() = runTest {
+    fun `executeAuthenticatedCommand LOCK transitions state to LOCKED and returns SUCCEEDED`() = runTest {
         val command = AuthenticatedRemoteCommand(
             commandId = "cmd-lock-101",
             deviceId = "sentinel-agent-local",
@@ -76,7 +91,7 @@ class PolicyEnforcementTest {
         )
 
         val status = PolicyEnforcementManager.executeAuthenticatedCommand(context, command, testScope)
-        assertEquals(CommandLifecycleState.ACKNOWLEDGED, status)
+        assertEquals(CommandLifecycleState.SUCCEEDED, status)
         assertEquals(SecurityPolicyState.LOCKED, PolicyEnforcementManager.getCurrentPolicyState(context))
         assertTrue(PolicyEnforcementManager.isPolicyLocked(context))
     }
@@ -90,11 +105,10 @@ class PolicyEnforcementTest {
         )
 
         val firstStatus = PolicyEnforcementManager.executeAuthenticatedCommand(context, command, testScope)
-        assertEquals(CommandLifecycleState.ACKNOWLEDGED, firstStatus)
+        assertEquals(CommandLifecycleState.SUCCEEDED, firstStatus)
 
-        // Second execution of the identical commandId should be rejected
         val duplicateStatus = PolicyEnforcementManager.executeAuthenticatedCommand(context, command, testScope)
-        assertEquals(CommandLifecycleState.FAILED, duplicateStatus)
+        assertEquals(CommandLifecycleState.REJECTED, duplicateStatus)
     }
 
     @Test
@@ -103,12 +117,25 @@ class PolicyEnforcementTest {
             commandId = "cmd-lock-103",
             deviceId = "sentinel-agent-local",
             commandType = "LOCK_DEVICE",
-            expiresAt = System.currentTimeMillis() - 10000L
+            expiresAt = System.currentTimeMillis() - 10_000L
         )
 
         val status = PolicyEnforcementManager.executeAuthenticatedCommand(context, expiredCommand, testScope)
-        assertEquals(CommandLifecycleState.FAILED, status)
+        assertEquals(CommandLifecycleState.EXPIRED, status)
         assertEquals(SecurityPolicyState.NORMAL, PolicyEnforcementManager.getCurrentPolicyState(context))
+    }
+
+    @Test
+    fun `executeAuthenticatedCommand DPM failure gives FAILED and transitions to POLICY_ERROR`() = runTest {
+        PolicyEnforcementManager.simulateDpmFailure = true
+        val command = AuthenticatedRemoteCommand(
+            commandId = "cmd-dpm-fail-999",
+            deviceId = "sentinel-agent-local",
+            commandType = "LOCK_DEVICE"
+        )
+        val status = PolicyEnforcementManager.executeAuthenticatedCommand(context, command, testScope)
+        assertEquals(CommandLifecycleState.FAILED, status)
+        assertEquals(SecurityPolicyState.POLICY_ERROR, PolicyEnforcementManager.getCurrentPolicyState(context))
     }
 
     @Test
@@ -120,15 +147,16 @@ class PolicyEnforcementTest {
         )
 
         val status = PolicyEnforcementManager.executeAuthenticatedCommand(context, invalidCommand, testScope)
-        assertEquals(CommandLifecycleState.FAILED, status)
+        assertEquals(CommandLifecycleState.REJECTED, status)
     }
 
     @Test
-    fun `authorizeLocalUnlock unlocks with valid device-specific recovery token`() {
+    fun `authorizeLocalUnlock unlocks with valid CSPRNG offline recovery token`() {
         PolicyEnforcementManager.setPolicyState(context, SecurityPolicyState.LOCKED, "Lock before unlock test")
         assertTrue(PolicyEnforcementManager.isPolicyLocked(context))
 
-        val recoveryToken = PolicyEnforcementManager.getDeviceSpecificRecoveryToken(context)
+        val recoveryToken = PolicyEnforcementManager.rotateOfflineRecoveryToken(context)
+        assertTrue(PolicyEnforcementManager.hasOfflineRecoveryToken(context))
         val result = PolicyEnforcementManager.authorizeLocalUnlock(context, recoveryToken)
         assertTrue(result)
         assertEquals(SecurityPolicyState.NORMAL, PolicyEnforcementManager.getCurrentPolicyState(context))
@@ -137,6 +165,7 @@ class PolicyEnforcementTest {
 
     @Test
     fun `authorizeLocalUnlock fails with invalid PIN`() {
+        PolicyEnforcementManager.updateOwnerPasscode(context, "987654")
         PolicyEnforcementManager.setPolicyState(context, SecurityPolicyState.LOCKED, "Lock before invalid unlock test")
         assertTrue(PolicyEnforcementManager.isPolicyLocked(context))
 
@@ -147,17 +176,45 @@ class PolicyEnforcementTest {
     }
 
     @Test
-    fun `getDpcStatusMap returns complete diagnostic mapping`() {
+    fun `getDpcStatusMap returns truthful SentinelX v2 diagnostic keys`() {
         val map = PolicyEnforcementManager.getDpcStatusMap(context)
         assertTrue(map.containsKey("DEVICE OWNER"))
         assertTrue(map.containsKey("DPC ACTIVE"))
-        assertTrue(map.containsKey("LOCK TASK PERMITTED"))
-        assertTrue(map.containsKey("LOCK TASK ACTIVE"))
-        assertTrue(map.containsKey("ENROLLMENT"))
-        assertTrue(map.containsKey("CLOUD CONNECTION"))
-        assertTrue(map.containsKey("LOCAL POLICY"))
-        assertTrue(map.containsKey("REMOTE POLICY"))
+        assertTrue(map.containsKey("PROVISIONING LEVEL"))
+        assertTrue(map.containsKey("KEYSTORE VAULT"))
+        assertTrue(map.containsKey("COMMAND VERIFY KEY"))
+        assertTrue(map.containsKey("NETWORK"))
         assertTrue(map.containsKey("OPERATING MODE"))
-        assertEquals("CONSUMER MODE", map["OPERATING MODE"])
+        assertEquals("DEVICE ADMIN MODE", map["OPERATING MODE"])
+        assertEquals("DEVICE ADMIN (LIMITED)", map["PROVISIONING LEVEL"])
+    }
+
+    @Test
+    fun `setCameraDisabled fails cleanly without throwing when only legacy Device Admin is active`() {
+        assertTrue(DeviceAdminHelper.isDeviceAdminActive(context))
+        assertFalse(DeviceAdminHelper.isDeviceOwnerApp(context))
+        assertFalse(DeviceAdminHelper.canControlCameraPolicy(context))
+
+        val result = DeviceAdminHelper.setCameraDisabled(context, true)
+        assertFalse(result)
+        assertFalse(DeviceAdminHelper.getCameraDisabled(context))
+    }
+
+    @Test
+    fun `setCameraDisabled succeeds when Device Owner is active`() {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager
+        val shadowDpm = Shadows.shadowOf(dpm)
+        shadowDpm.setDeviceOwner(DeviceAdminHelper.getAdminComponentName(context))
+
+        assertTrue(DeviceAdminHelper.isDeviceOwnerApp(context))
+        assertTrue(DeviceAdminHelper.canControlCameraPolicy(context))
+
+        val enabledResult = DeviceAdminHelper.setCameraDisabled(context, true)
+        assertTrue(enabledResult)
+        assertTrue(DeviceAdminHelper.getCameraDisabled(context))
+
+        val disabledResult = DeviceAdminHelper.setCameraDisabled(context, false)
+        assertTrue(disabledResult)
+        assertFalse(DeviceAdminHelper.getCameraDisabled(context))
     }
 }

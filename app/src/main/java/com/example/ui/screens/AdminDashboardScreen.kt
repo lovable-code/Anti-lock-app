@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -8,11 +9,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.*
@@ -27,6 +31,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.DeviceEntity
@@ -46,7 +51,9 @@ enum class SecurityActionType {
     WIPE,
     LOST_MODE,
     TIMED_LOCK,
-    EMERGENCY_LOCK_ALL
+    EMERGENCY_LOCK_ALL,
+    SMS_LOCK,
+    SMS_UNLOCK
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,10 +77,18 @@ fun AdminDashboardScreen(
     var selectedTimedLockSeconds by remember { mutableStateOf(180L) }
 
     // Enrollment inputs
+    val sessionClaims by viewModel.sessionClaims.collectAsStateWithLifecycle()
+    val isSparkModeActive by viewModel.isSparkModeActive.collectAsStateWithLifecycle()
+    val sparkFreeModeEnabled by viewModel.sparkFreeModeEnabled.collectAsStateWithLifecycle()
+    val cloudStatusMessage by viewModel.cloudStatusMessage.collectAsStateWithLifecycle()
+    val isCloudBusy by viewModel.isCloudBusy.collectAsStateWithLifecycle()
+    val activeEnrollmentQrUri by viewModel.activeEnrollmentQrUri.collectAsStateWithLifecycle()
     var newDeviceName by remember { mutableStateOf("") }
     var newDeviceModel by remember { mutableStateOf("") }
     var generatedPairingCode by remember { mutableStateOf("") }
+    var enrollModalError by remember { mutableStateOf<String?>(null) }
     var isPrivacyAcknowledged by remember { mutableStateOf(false) }
+    var enrollmentTab by remember { mutableStateOf(0) } // 0: Fast OTP/QR, 1: Android Enterprise DPC (ADB/NFC)
 
     // Lost mode custom payload inputs
     var customLostMsg by remember { mutableStateOf("This device is lost. Please contact owner immediately.") }
@@ -111,13 +126,72 @@ fun AdminDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text(
-                text = "Inspired by Branton",
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(bottom = 8.dp)
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Inspired by Branton • Role: ${sessionClaims.role.name}",
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                if (!sessionClaims.role.canIssueCommands) {
+                    if (isSparkModeActive || sparkFreeModeEnabled) {
+                        Surface(
+                            color = EmeraldNeon.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, EmeraldNeon.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Free Spark Firestore Mode Active", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = EmeraldNeon)
+                                Text("Pairing, live telemetry, and remote Lock/Unlock sync directly via Firestore — no billing card or Cloud Functions needed. Publish the updated firestore.rules once in Firebase Console.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f))
+                            }
+                        }
+                    } else {
+                        Surface(
+                            color = AlertOrange.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, AlertOrange.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Cloud Admin Claim Inactive", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = AlertOrange)
+                                    Text("Bootstrap ADMIN role via Cloud Functions to sign remote commands.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+                                }
+                                Button(
+                                    enabled = !isCloudBusy,
+                                    onClick = {
+                                        viewModel.bootstrapAdminRole { _, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AlertOrange, contentColor = Color.Black)
+                                ) {
+                                    Text(if (isCloudBusy) "..." else "ACTIVATE", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!cloudStatusMessage.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { viewModel.dismissCloudStatusMessage() }
+                    ) {
+                        Text(
+                            text = cloudStatusMessage ?: "",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
         }
 
         // =========================================================================
@@ -145,7 +219,8 @@ fun AdminDashboardScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -230,8 +305,16 @@ fun AdminDashboardScreen(
                     ) {
                         Button(
                             onClick = {
-                                generatedPairingCode = viewModel.generateNewPairingCode()
+                                enrollModalError = null
                                 showEnrollModal = true
+                                viewModel.requestCloudEnrollmentToken { ok, token, msg ->
+                                    if (ok) {
+                                        generatedPairingCode = token
+                                        enrollModalError = null
+                                    } else {
+                                        enrollModalError = msg
+                                    }
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = EmeraldNeon,
@@ -240,7 +323,7 @@ fun AdminDashboardScreen(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("enroll_pair_device_btn")
                         ) {
                             Icon(Icons.Filled.QrCode, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -248,7 +331,9 @@ fun AdminDashboardScreen(
                             Text(
                                 text = "Pair / Enroll Device",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
@@ -264,7 +349,7 @@ fun AdminDashboardScreen(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1.2f)
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("emergency_lock_all_btn")
                         ) {
                             Icon(Icons.Filled.GppMaybe, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -272,7 +357,9 @@ fun AdminDashboardScreen(
                             Text(
                                 text = "Emergency Lock All",
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -287,21 +374,19 @@ fun AdminDashboardScreen(
             var newPinInput by remember { mutableStateOf("") }
             var isSyncing by remember { mutableStateOf(false) }
             var syncStep by remember { mutableIntStateOf(0) }
-            val currentOwnerPin by viewModel.ownerPasscodeFlow.collectAsStateWithLifecycle()
+            val isOwnerPinEnrolled by viewModel.isOwnerPinEnrolled.collectAsStateWithLifecycle()
 
             LaunchedEffect(isSyncing) {
                 if (isSyncing) {
                     syncStep = 1
-                    kotlinx.coroutines.delay(1200)
+                    kotlinx.coroutines.delay(350)
                     syncStep = 2
-                    kotlinx.coroutines.delay(1200)
+                    kotlinx.coroutines.delay(350)
                     syncStep = 3
-                    kotlinx.coroutines.delay(1200)
+                    kotlinx.coroutines.delay(350)
                     isSyncing = false
                     syncStep = 0
-                    viewModel.setOwnerPasscode(newPinInput)
-                    Toast.makeText(context, "✅ PIN change synchronized across all active devices!", Toast.LENGTH_SHORT).show()
-                    newPinInput = ""
+                    Toast.makeText(context, "Owner PIN saved securely in Android Keystore!", Toast.LENGTH_SHORT).show()
                 }
             }
 
@@ -321,7 +406,8 @@ fun AdminDashboardScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -343,7 +429,7 @@ fun AdminDashboardScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Set administrative codes. Updates will propagate fleet-wide.",
+                                    text = "Set administrative codes. Stored salted & hashed in Keystore.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                                 )
@@ -362,23 +448,23 @@ fun AdminDashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "ACTIVE FLEET SECURITY PIN:",
+                            text = "OWNER PIN STATUS:",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                             fontFamily = FontFamily.Monospace
                         )
                         Surface(
-                            color = EmeraldNeon.copy(alpha = 0.15f),
+                            color = if (isOwnerPinEnrolled) EmeraldNeon.copy(alpha = 0.15f) else AlertOrange.copy(alpha = 0.18f),
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = " $currentOwnerPin ",
-                                fontSize = 14.sp,
+                                text = if (isOwnerPinEnrolled) "CONFIGURED" else "UNSET",
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = EmeraldNeon,
+                                color = if (isOwnerPinEnrolled) EmeraldNeon else AlertOrange,
                                 fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -405,7 +491,7 @@ fun AdminDashboardScreen(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = "BROADCASTING PIN UPDATE OVER SOCKET...",
+                                        text = "UPDATING ANDROID KEYSTORE VAULT...",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 11.sp,
                                         color = EmeraldNeon,
@@ -422,7 +508,7 @@ fun AdminDashboardScreen(
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Text(
-                                            text = "Sign administrative payload with Owner Certificate",
+                                            text = "Generate CSPRNG 128-bit cryptographic salt",
                                             fontSize = 11.sp,
                                             color = if (syncStep >= 1) MaterialTheme.colorScheme.onSurface else Color.Gray
                                         )
@@ -435,7 +521,7 @@ fun AdminDashboardScreen(
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Text(
-                                            text = "Publish to WebSocket Gateway (wss://sentinelx.secure)",
+                                            text = "Derive PBKDF2-HMAC-SHA256 verifier (120,000 rounds)",
                                             fontSize = 11.sp,
                                             color = if (syncStep >= 2) MaterialTheme.colorScheme.onSurface else Color.Gray
                                         )
@@ -448,7 +534,7 @@ fun AdminDashboardScreen(
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Text(
-                                            text = "Acknowledge secure update on enrolled device agents",
+                                            text = "Commit encrypted PIN strictly inside Android Keystore",
                                             fontSize = 11.sp,
                                             color = if (syncStep >= 3) MaterialTheme.colorScheme.onSurface else Color.Gray
                                         )
@@ -487,7 +573,10 @@ fun AdminDashboardScreen(
 
                             Button(
                                 onClick = {
-                                    if (newPinInput.length >= 4) {
+                                    val pinToApply = newPinInput.trim()
+                                    if (pinToApply.length >= 4) {
+                                        viewModel.setOwnerPasscode(pinToApply)
+                                        newPinInput = ""
                                         isSyncing = true
                                     } else {
                                         Toast.makeText(context, "PIN code must be at least 4 digits!", Toast.LENGTH_SHORT).show()
@@ -548,7 +637,9 @@ fun AdminDashboardScreen(
                         modifier = Modifier.padding(bottom = 12.dp)
                     )
 
-                    var cameraDisabled by remember { mutableStateOf(false) }
+                    val canManageCamera = remember(context) { com.example.util.DeviceAdminHelper.canControlCameraPolicy(context) }
+                    var cameraDisabled by remember(context) { mutableStateOf(com.example.util.DeviceAdminHelper.getCameraDisabled(context)) }
+                    var antiTamperEnabled by remember(context) { mutableStateOf(com.example.util.DeviceAdminHelper.isAntiTamperActive(context)) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -556,20 +647,155 @@ fun AdminDashboardScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Disable Camera globally", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("Hardware-level MDM camera restriction", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                            Text(
+                                text = if (canManageCamera) {
+                                    "Hardware-level MDM camera restriction"
+                                } else {
+                                    "Requires Device Owner (DPC) privileges on Android 10+"
+                                },
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
                         }
                         Switch(
                             checked = cameraDisabled,
                             onCheckedChange = {
-                                cameraDisabled = it
-                                val result = com.example.util.DeviceAdminHelper.setCameraDisabled(context, it)
-                                if (result.first) {
-                                    Toast.makeText(context, "MDM Camera Policy updated", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Failed! ${result.second}", Toast.LENGTH_LONG).show()
+                                if (!canManageCamera) {
                                     cameraDisabled = false
+                                    Toast.makeText(
+                                        context,
+                                        "Camera restriction requires Device Owner (DPC) privileges on Android 10+.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    val success = com.example.util.DeviceAdminHelper.setCameraDisabled(context, it)
+                                    if (success) {
+                                        cameraDisabled = it
+                                        Toast.makeText(context, "MDM Camera Policy updated", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        cameraDisabled = com.example.util.DeviceAdminHelper.getCameraDisabled(context)
+                                        Toast.makeText(context, "Failed to update camera policy (Requires Device Owner / Admin)", Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Offline Anti-Tamper Protection", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Disallow Safe Boot, Factory Reset, Force-Stop & Uninstall", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        }
+                        Switch(
+                            checked = antiTamperEnabled,
+                            onCheckedChange = { enabled ->
+                                antiTamperEnabled = enabled
+                                if (enabled) {
+                                    val ok = com.example.util.DeviceAdminHelper.applyAntiTamperRestrictions(context)
+                                    com.example.util.DeviceAdminHelper.setUserControlDisabled(context, listOf(context.packageName))
+                                    if (ok) {
+                                        Toast.makeText(context, "Anti-Tamper armed! Factory reset, safe boot & force-stop blocked.", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "Requires Device Owner privileges (DPC mode).", Toast.LENGTH_LONG).show()
+                                        antiTamperEnabled = false
+                                    }
+                                } else {
+                                    com.example.util.DeviceAdminHelper.clearUserRestrictions(context)
+                                    Toast.makeText(context, "Anti-Tamper restrictions cleared.", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val prefs = remember(context) { context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE) }
+                    var screenPinningEnabled by remember { mutableStateOf(prefs.getBoolean("enable_screen_pinning_kiosk", false)) }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Screen Pinning / Kiosk Lock", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Enables Android App Pinning (startLockTask) to lock Home and Back buttons (leave OFF on personal test phones)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        }
+                        Switch(
+                            checked = screenPinningEnabled,
+                            onCheckedChange = { enabled ->
+                                screenPinningEnabled = enabled
+                                prefs.edit().putBoolean("enable_screen_pinning_kiosk", enabled).apply()
+                                Toast.makeText(context, if (enabled) "Screen pinning kiosk mode enabled" else "Screen pinning kiosk mode disabled", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("screen_pinning_kiosk_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    var simTamperEnabled by remember { mutableStateOf(prefs.getBoolean("sim_tamper_lockdown_enabled", false)) }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("SIM Removal Lockdown", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Triggers immediate emergency lockdown if SIM card is removed or swapped", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        }
+                        Switch(
+                            checked = simTamperEnabled,
+                            onCheckedChange = { enabled ->
+                                simTamperEnabled = enabled
+                                prefs.edit().putBoolean("sim_tamper_lockdown_enabled", enabled).apply()
+                                Toast.makeText(context, if (enabled) "SIM tamper guard armed" else "SIM tamper guard disabled", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    var turnScreenOffOnLock by remember {
+                        mutableStateOf(
+                            prefs.getBoolean(
+                                com.example.util.DeviceAdminHelper.PREF_TURN_SCREEN_OFF_ON_LOCK,
+                                false
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Turn Screen Off on Lock", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Calls lockNow() to turn the display off when locking (leave OFF in emulators or while testing)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        }
+                        Switch(
+                            checked = turnScreenOffOnLock,
+                            onCheckedChange = { enabled ->
+                                turnScreenOffOnLock = enabled
+                                prefs.edit().putBoolean(
+                                    com.example.util.DeviceAdminHelper.PREF_TURN_SCREEN_OFF_ON_LOCK,
+                                    enabled
+                                ).apply()
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) "Display will turn off on lock" else "Display will stay ON when locked",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier.testTag("turn_screen_off_on_lock_switch")
                         )
                     }
                 }
@@ -646,11 +872,12 @@ fun AdminDashboardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val roleOnline = sessionClaims.role != com.example.security.SentinelRole.UNAUTHENTICATED
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Box(modifier = Modifier.size(8.dp).background(EmeraldNeon, CircleShape))
-                                Text("SECURE CLOUD GATEWAY LINK", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
+                                Box(modifier = Modifier.size(8.dp).background(if (roleOnline) EmeraldNeon else AlertOrange, CircleShape))
+                                Text("CLOUD AUTH & ROLE CLAIM", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
                             }
-                            Text("ACTIVE • TLS 1.3", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = EmeraldNeon)
+                            Text(sessionClaims.role.name, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = if (roleOnline) EmeraldNeon else AlertOrange)
                         }
 
                         if (devices.isEmpty()) {
@@ -660,10 +887,10 @@ fun AdminDashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(modifier = Modifier.size(8.dp).background(EmeraldNeon, CircleShape))
+                                    Box(modifier = Modifier.size(8.dp).background(Color.Gray, CircleShape))
                                     Text("LOCAL DEVICE AGENT", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
                                 }
-                                Text("CONNECTED • ONLINE", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = EmeraldNeon)
+                                Text("NO DEVICES REGISTERED", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = Color.Gray)
                             }
                         } else {
                             devices.forEach { device ->
@@ -674,7 +901,10 @@ fun AdminDashboardScreen(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Box(modifier = Modifier.size(8.dp).background(if (device.isOnline) EmeraldNeon else Color.Gray, CircleShape))
-                                        Text("DEVICE: ${device.name.uppercase()}", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
+                                        Column {
+                                            Text("DEVICE: ${device.name.uppercase()}", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
+                                            Text("ID: ${device.id}", fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f))
+                                        }
                                     }
                                     Text(if (device.isOnline) "ONLINE • REALTIME" else "OFFLINE", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = if (device.isOnline) EmeraldNeon else Color.Gray)
                                 }
@@ -726,24 +956,38 @@ fun AdminDashboardScreen(
                             }
                         }
                     } else {
-                        if (diagSuccess) {
+                        if (diagSuccess && diagnosticsProgress.isNotEmpty()) {
+                            val passCount = diagnosticsProgress.count { it.startsWith("[PASS]") }
+                            val warnCount = diagnosticsProgress.count { it.startsWith("[WARN]") }
+                            val failCount = diagnosticsProgress.count { it.startsWith("[FAIL]") }
+                            val bannerColor = when {
+                                failCount > 0 -> DangerRed
+                                warnCount > 0 -> AlertOrange
+                                else -> EmeraldNeon
+                            }
                             Surface(
-                                color = EmeraldNeon.copy(alpha = 0.12f),
+                                color = bannerColor.copy(alpha = 0.12f),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Icon(Icons.Filled.Verified, contentDescription = null, tint = EmeraldNeon, modifier = Modifier.size(16.dp))
                                     Text(
-                                        text = "DIAGNOSTIC TEST PASSED: Enrollment connection is 100% stable with zero data-packet drops.",
+                                        text = "LIVE CHECK COMPLETE: $passCount PASS • $warnCount WARN • $failCount FAIL",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = EmeraldNeon
+                                        color = bannerColor
                                     )
+                                    diagnosticsProgress.drop(1).forEach { line ->
+                                        Text(
+                                            text = line,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -757,7 +1001,6 @@ fun AdminDashboardScreen(
                                     diagSuccess = false
                                     viewModel.runResiliencyDiagnostics {
                                         diagSuccess = true
-                                        Toast.makeText(context, "✅ All enrollment handshakes verified successfully!", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 shape = RoundedCornerShape(8.dp),
@@ -794,10 +1037,22 @@ fun AdminDashboardScreen(
         }
 
         // =========================================================================
+        // SECTION 1.8: DIRECT OFFLINE SMS COMMAND CENTER (SEND & PAIR REAL SMS)
+        // =========================================================================
+        item {
+            com.example.ui.components.OfflineSmsCommandCard(
+                devices = devices,
+                localDeviceId = viewModel.localDeviceId
+            )
+        }
+
+        // =========================================================================
         // SECTION 1.5: MDM & DPC ENFORCEMENT DIAGNOSTICS CARD
         // =========================================================================
         item {
-            val dpcStatusMap = com.example.util.PolicyEnforcementManager.getDpcStatusMap(context)
+            val dpcStatusMap = remember(devices, lockedOrLostCount) {
+                com.example.util.PolicyEnforcementManager.getDpcStatusMap(context)
+            }
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -921,7 +1176,9 @@ fun AdminDashboardScreen(
 
                 // Filter Chips Row
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     FilterChip(
@@ -983,19 +1240,39 @@ fun AdminDashboardScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "ENROLLED DEVICE AGENTS (${filteredDevices.size})",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                    letterSpacing = 1.sp
-                )
-                Text(
-                    text = "TLS 1.3 Encrypted Socket",
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = Color.Gray
-                )
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "ENROLLED DEVICE AGENTS (${filteredDevices.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        text = "TLS 1.3 Encrypted Socket",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color.Gray
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.deduplicateFleetDevices { count ->
+                            Toast.makeText(
+                                context,
+                                if (count > 0) "Purged $count duplicate emulator/device instance(s)!" else "Hardware fleet is clean (No duplicates found)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("deduplicate_fleet_btn")
+                ) {
+                    Icon(Icons.Filled.CleaningServices, contentDescription = null, modifier = Modifier.size(14.dp), tint = EmeraldNeon)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Deduplicate Fleet", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = EmeraldNeon)
+                }
             }
         }
 
@@ -1068,6 +1345,14 @@ fun AdminDashboardScreen(
                         targetDeviceForAction = device
                         activeActionType = SecurityActionType.LOST_MODE
                     },
+                    onSmsLockClick = {
+                        targetDeviceForAction = device
+                        activeActionType = SecurityActionType.SMS_LOCK
+                    },
+                    onSmsUnlockClick = {
+                        targetDeviceForAction = device
+                        activeActionType = SecurityActionType.SMS_UNLOCK
+                    },
                     onToggleAlarm = {
                         if (device.isAlarmActive) {
                             viewModel.triggerRemoteCommand(device.id, "STOP_ALARM")
@@ -1107,7 +1392,28 @@ fun AdminDashboardScreen(
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    TabRow(
+                        selectedTabIndex = enrollmentTab,
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                        contentColor = EmeraldNeon
+                    ) {
+                        Tab(
+                            selected = enrollmentTab == 0,
+                            onClick = { enrollmentTab = 0 },
+                            text = { Text("Peer QR/OTP", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                        )
+                        Tab(
+                            selected = enrollmentTab == 1,
+                            onClick = { enrollmentTab = 1 },
+                            text = { Text("DPC Owner Setup", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                        )
+                    }
+
+                    if (enrollmentTab == 0) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                         shape = RoundedCornerShape(10.dp),
@@ -1117,42 +1423,141 @@ fun AdminDashboardScreen(
                             modifier = Modifier.padding(14.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text("AUTHORIZATION OTP / QR PAIRING CODE:", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
+                            Text("ONE-TIME BACKEND ENROLLMENT TOKEN & QR:", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
                             Spacer(modifier = Modifier.height(8.dp))
-                            
-                            // Real QR Code Display for Peer Enrollment
-                            Box(
-                                modifier = Modifier
-                                    .size(160.dp)
-                                    .background(Color.White, RoundedCornerShape(12.dp))
-                                    .border(2.dp, EmeraldNeon, RoundedCornerShape(12.dp))
-                                    .padding(12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                com.example.ui.screens.QRCodeDisplay(
-                                    contentString = "sentinelx://enroll?agent_id=${viewModel.localDeviceId}&token=$generatedPairingCode",
-                                    modifier = Modifier.fillMaxSize()
-                                )
+
+                            if (generatedPairingCode.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(160.dp)
+                                        .background(Color.White, RoundedCornerShape(12.dp))
+                                        .border(2.dp, EmeraldNeon, RoundedCornerShape(12.dp))
+                                        .padding(12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    com.example.ui.screens.QRCodeDisplay(
+                                        contentString = activeEnrollmentQrUri.ifBlank {
+                                            "sentinelx://enroll?agent_id=${viewModel.localDeviceId}&token=$generatedPairingCode"
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            } else {
+                                CircularProgressIndicator(color = EmeraldNeon, modifier = Modifier.size(28.dp))
                             }
-                            
+
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = generatedPairingCode,
-                                fontSize = 28.sp,
+                                text = generatedPairingCode.ifBlank { if (isCloudBusy) "MINTING..." else "UNAVAILABLE" },
+                                fontSize = if (generatedPairingCode.length > 10) 14.sp else 24.sp,
                                 fontWeight = FontWeight.Black,
                                 fontFamily = FontFamily.Monospace,
-                                color = EmeraldNeon,
-                                letterSpacing = 4.sp
+                                color = if (generatedPairingCode.isNotBlank()) EmeraldNeon else AlertOrange,
+                                letterSpacing = 1.sp
                             )
-                            Text("Expires in 10 minutes • Scannable via SentinelX Scanner", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                            Text("Expires in 15 minutes • Single-use SHA-256 backend token", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                            if (!enrollModalError.isNullOrBlank()) {
+                                Text(
+                                    text = enrollModalError ?: "",
+                                    fontSize = 10.sp,
+                                    color = AlertOrange,
+                                    modifier = Modifier.padding(top = 6.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
-                                onClick = { generatedPairingCode = viewModel.generateNewPairingCode() },
+                                enabled = !isCloudBusy,
+                                onClick = {
+                                    viewModel.requestCloudEnrollmentToken { ok, token, msg ->
+                                        if (ok) {
+                                            generatedPairingCode = token
+                                            enrollModalError = null
+                                        } else {
+                                            enrollModalError = msg
+                                        }
+                                    }
+                                },
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Generate New OTP", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(if (isCloudBusy) "Requesting..." else "Mint New Enrollment Token", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = EmeraldNeon.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("How to enroll a managed device:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = EmeraldNeon)
+                                    Text("1. Ensure Cloud Functions v2 are deployed and your Admin role claim is active.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                                    Text("2. On the target phone, open SentinelX -> Dashboard -> 'Re-Enroll / Connect to Admin'.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                                    Text("3. Scan the QR code above or paste the token to call redeemEnrollmentToken.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                                    Text("4. The device receives an isolated DEVICE token and ECDSA P-256 verification key.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f))
+                                }
+                            }
+                        }
+                    }
+                    } else {
+                        // Direct DPC Provisioning Guide (ADB shell / Zero Touch / Factory Provisioning)
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Filled.Terminal, contentDescription = null, tint = EmeraldNeon, modifier = Modifier.size(16.dp))
+                                    Text("DPC Device Owner Provisioning:", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = EmeraldNeon)
+                                }
+                                Text(
+                                    text = "To grant full Device Owner (DPC) privileges without factory QR reset, run this terminal command via USB ADB or management console:",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                                )
+                                val adbCommand = "dpm set-device-owner ${context.packageName}/com.example.receiver.SentinelDeviceAdminReceiver"
+                                Surface(
+                                    color = Color.Black,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = adbCommand,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                            color = EmeraldNeon,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                                val clip = android.content.ClipData.newPlainText("ADB DPC Command", adbCommand)
+                                                clipboard?.setPrimaryClip(clip)
+                                                Toast.makeText(context, "DPC command copied to clipboard!", Toast.LENGTH_SHORT).show()
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy", tint = EmeraldNeon, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "• Pre-requisite: Remove Google/email accounts from device before running command, or execute on first boot.\n• Instantly enables silent updates, hardware lock-task pinning, and persistent kiosk security.",
+                                    fontSize = 9.5.sp,
+                                    lineHeight = 13.sp,
+                                    color = Color.Gray
+                                )
                             }
                         }
                     }
@@ -1280,7 +1685,7 @@ fun AdminDashboardScreen(
                 activeActionType = null
                 targetDeviceForAction = null
             },
-            onConfirmAction = { ownerPin ->
+            onConfirmAction = { ownerPin, biometricVerified ->
                 when (actionType) {
                     SecurityActionType.LOCK -> {
                         targetDeviceForAction?.let { dev ->
@@ -1290,7 +1695,7 @@ fun AdminDashboardScreen(
                     }
                     SecurityActionType.UNLOCK -> {
                         targetDeviceForAction?.let { dev ->
-                            if (viewModel.authenticateOwner(ownerPin)) {
+                            if (biometricVerified || viewModel.authenticateOwner(ownerPin)) {
                                 viewModel.triggerRemoteCommand(dev.id, "UNLOCK_DEVICE")
                                 Toast.makeText(context, "Remote unlock command sent to ${dev.name}", Toast.LENGTH_SHORT).show()
                             } else {
@@ -1301,7 +1706,7 @@ fun AdminDashboardScreen(
                     SecurityActionType.WIPE -> {
                         targetDeviceForAction?.let { dev ->
                             viewModel.triggerRemoteCommand(dev.id, "WIPE_DEVICE")
-                            Toast.makeText(context, "🚨 DATA WIPE DISPATCHED TO ${dev.name}", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, "DATA WIPE DISPATCHED TO ${dev.name}", Toast.LENGTH_LONG).show()
                         }
                     }
                     SecurityActionType.LOST_MODE -> {
@@ -1327,8 +1732,26 @@ fun AdminDashboardScreen(
                         }
                     }
                     SecurityActionType.EMERGENCY_LOCK_ALL -> {
-                        viewModel.lockAllDevices()
-                        Toast.makeText(context, "🚨 EMERGENCY LOCKDOWN DISPATCHED TO ALL $totalDevices DEVICES", Toast.LENGTH_LONG).show()
+                        if (biometricVerified || viewModel.authenticateOwner(ownerPin)) {
+                            viewModel.lockAllDevices()
+                            Toast.makeText(context, "EMERGENCY LOCKDOWN DISPATCHED TO ALL $totalDevices DEVICES", Toast.LENGTH_LONG).show()
+                        } else {
+                            Toast.makeText(context, "Invalid Owner PIN! Emergency lockdown denied.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    SecurityActionType.SMS_LOCK -> {
+                        targetDeviceForAction?.let { dev ->
+                            com.example.util.SmsCommandManager.sendSmsCommand(context, dev.id, "LOCK") { success, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    SecurityActionType.SMS_UNLOCK -> {
+                        targetDeviceForAction?.let { dev ->
+                            com.example.util.SmsCommandManager.sendSmsCommand(context, dev.id, "UNLOCK") { success, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                 }
                 activeActionType = null
@@ -1390,6 +1813,8 @@ fun AdminDeviceControlCard(
     onCancelTimerClick: () -> Unit = {},
     onWipeClick: () -> Unit,
     onLostModeClick: () -> Unit,
+    onSmsLockClick: () -> Unit = {},
+    onSmsUnlockClick: () -> Unit = {},
     onToggleAlarm: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -1509,7 +1934,7 @@ fun AdminDeviceControlCard(
                 val hours = remainingTimerSecs / 3600
                 val mins = (remainingTimerSecs % 3600) / 60
                 val secs = remainingTimerSecs % 60
-                val formattedTimer = String.format("%02d:%02d:%02d", hours, mins, secs)
+                val formattedTimer = String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, mins, secs)
 
                 Surface(
                     color = AlertOrange.copy(alpha = 0.15f),
@@ -1549,7 +1974,10 @@ fun AdminDeviceControlCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = "Network: ${device.networkStatus} • Health Score: ${device.healthScore}%",
                         fontSize = 11.sp,
@@ -1557,7 +1985,7 @@ fun AdminDeviceControlCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Battery: ${device.batteryPercentage}% ${if (device.isCharging) "(Charging)" else ""} • Last Seen: $lastActiveFormatted",
+                        text = "Battery: ${if (device.batteryPercentage >= 0) "${device.batteryPercentage}%" else "UNAVAILABLE"} ${if (device.isCharging) "(Charging)" else ""} • Last Seen: $lastActiveFormatted",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1686,6 +2114,34 @@ fun AdminDeviceControlCard(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Offline Out-of-Band SMS Channel Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onSmsLockClick,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.weight(1f).testTag("admin_sms_lock_btn_${device.id}")
+                ) {
+                    Icon(Icons.Filled.Sms, contentDescription = null, modifier = Modifier.size(14.dp), tint = AlertOrange)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Send LOCK via SMS", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+
+                OutlinedButton(
+                    onClick = onSmsUnlockClick,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.weight(1f).testTag("admin_sms_unlock_btn_${device.id}")
+                ) {
+                    Icon(Icons.Filled.Sms, contentDescription = null, modifier = Modifier.size(14.dp), tint = EmeraldNeon)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Send UNLOCK via SMS", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }
@@ -1706,7 +2162,7 @@ fun EnhancedSecurityActionDialog(
     selectedMinutes: Long = 180L,
     onSelectedMinutesChange: (Long) -> Unit = {},
     onDismiss: () -> Unit,
-    onConfirmAction: (ownerPin: String) -> Unit
+    onConfirmAction: (ownerPin: String, biometricVerified: Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var checkConfirm1 by remember { mutableStateOf(false) }
@@ -1715,12 +2171,14 @@ fun EnhancedSecurityActionDialog(
     var wipePhraseInput by remember { mutableStateOf("") }
     var inputError by remember { mutableStateOf(false) }
 
-    var customMinutesInput by remember { mutableStateOf("180") }
+    var targetPhoneInput by remember(targetDevice?.id) {
+        mutableStateOf(targetDevice?.let { com.example.util.SmsCommandManager.getTargetDevicePhoneNumber(context, it.id) } ?: "")
+    }
 
     val accentColor = when (actionType) {
         SecurityActionType.WIPE, SecurityActionType.EMERGENCY_LOCK_ALL -> DangerRed
-        SecurityActionType.LOCK, SecurityActionType.LOST_MODE, SecurityActionType.TIMED_LOCK -> AlertOrange
-        SecurityActionType.UNLOCK -> EmeraldNeon
+        SecurityActionType.LOCK, SecurityActionType.LOST_MODE, SecurityActionType.TIMED_LOCK, SecurityActionType.SMS_LOCK -> AlertOrange
+        SecurityActionType.UNLOCK, SecurityActionType.SMS_UNLOCK -> EmeraldNeon
     }
 
     val titleText = when (actionType) {
@@ -1730,6 +2188,8 @@ fun EnhancedSecurityActionDialog(
         SecurityActionType.LOST_MODE -> if (targetDevice?.isLostMode == true) "DEACTIVATE LOST MODE" else "DEPLOY LOST MODE PAYLOAD"
         SecurityActionType.TIMED_LOCK -> "SCHEDULE TIMED AUTO-LOCK"
         SecurityActionType.EMERGENCY_LOCK_ALL -> "EMERGENCY FLEET-WIDE LOCKDOWN"
+        SecurityActionType.SMS_LOCK -> "TRANSMIT OFFLINE SMS LOCK"
+        SecurityActionType.SMS_UNLOCK -> "TRANSMIT OFFLINE SMS UNLOCK"
     }
 
     // Validation condition
@@ -1738,6 +2198,7 @@ fun EnhancedSecurityActionDialog(
         SecurityActionType.UNLOCK -> ownerPinInput.trim().length >= 4
         SecurityActionType.LOCK, SecurityActionType.LOST_MODE, SecurityActionType.TIMED_LOCK -> checkConfirm1
         SecurityActionType.EMERGENCY_LOCK_ALL -> checkConfirm1 && checkConfirm2 && ownerPinInput.trim().length >= 4
+        SecurityActionType.SMS_LOCK, SecurityActionType.SMS_UNLOCK -> checkConfirm1 && targetPhoneInput.trim().length >= 4
     }
 
     AlertDialog(
@@ -1759,6 +2220,7 @@ fun EnhancedSecurityActionDialog(
                             SecurityActionType.UNLOCK -> Icons.Filled.LockOpen
                             SecurityActionType.LOST_MODE -> Icons.Filled.GppMaybe
                             SecurityActionType.TIMED_LOCK -> Icons.Filled.HourglassBottom
+                            SecurityActionType.SMS_LOCK, SecurityActionType.SMS_UNLOCK -> Icons.Filled.Sms
                         },
                         contentDescription = "Security Alert",
                         tint = accentColor,
@@ -1781,7 +2243,10 @@ fun EnhancedSecurityActionDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 // Target Device Summary Header Box
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -1841,7 +2306,7 @@ fun EnhancedSecurityActionDialog(
 
                     SecurityActionType.LOCK -> {
                         Text(
-                            text = "• Immediately forces device screen lock via Device Admin.\n• Requires Owner PIN (default '1234' or '2026') to unlock screen.\n• Blocks back buttons and kiosk mode bypass attempts.",
+                            text = "• Immediately forces device screen lock via Device Admin.\n• Requires Admin Security PIN to unlock screen.\n• Blocks back buttons and kiosk mode bypass attempts.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                             lineHeight = 15.sp
@@ -1850,7 +2315,7 @@ fun EnhancedSecurityActionDialog(
 
                     SecurityActionType.UNLOCK -> {
                         Text(
-                            text = "• Clears remote lock policy state and unlocks the target device.\n• Enter your 4-digit Owner PIN code below to confirm authorization.",
+                            text = "• Clears remote lock policy state and unlocks the target device.\n• Enter your 4-8 digit Owner PIN or recovery token below to confirm authorization.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
                         )
@@ -1861,10 +2326,15 @@ fun EnhancedSecurityActionDialog(
                                 ownerPinInput = it
                                 inputError = false
                             },
-                            label = { Text("Enter 4-Digit Owner PIN") },
+                            label = { Text("Enter Owner PIN (4-8 Digits)") },
                             singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                             isError = inputError,
-                            supportingText = { Text("Default Owner PIN: 1234 or 2026") },
+                            supportingText = {
+                                if (inputError) {
+                                    Text("Invalid PIN. Access denied.")
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("dialog_owner_pin_input"),
@@ -1925,7 +2395,7 @@ fun EnhancedSecurityActionDialog(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                         ) {
                             items(
-                                listOf(
+                                items = listOf(
                                     30L to "30 sec",
                                     60L to "1 min",
                                     120L to "2 min",
@@ -1937,7 +2407,8 @@ fun EnhancedSecurityActionDialog(
                                     10800L to "3 hours",
                                     18000L to "5 hours",
                                     86400L to "1 day"
-                                )
+                                ),
+                                key = { it.first }
                             ) { (mins, label) ->
                                 FilterChip(
                                     selected = selectedMinutes == mins,
@@ -1958,14 +2429,69 @@ fun EnhancedSecurityActionDialog(
                         OutlinedTextField(
                             value = ownerPinInput,
                             onValueChange = { ownerPinInput = it },
-                            label = { Text("Enter 4-Digit Owner PIN") },
+                            label = { Text("Enter Owner PIN (4-8 Digits)") },
                             singleLine = true,
-                            supportingText = { Text("Default Owner PIN: 1234 or 2026") },
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("dialog_emergency_pin_input"),
                             shape = RoundedCornerShape(8.dp)
                         )
+                    }
+
+                    SecurityActionType.SMS_LOCK, SecurityActionType.SMS_UNLOCK -> {
+                        val isLock = actionType == SecurityActionType.SMS_LOCK
+                        val secretReady = remember(targetDevice?.id) {
+                            targetDevice?.let { com.example.util.SmsCommandManager.getTargetDeviceSmsSecret(context, it.id).isNotBlank() } ?: false
+                        }
+
+                        Text(
+                            text = if (isLock)
+                                "• Transmits an out-of-band LOCK command over cellular SMS directly to target device.\n• Authenticated with per-device 32-byte shared secret via HMAC-SHA256 and incrementing counter.\n• Locks the device immediately even if mobile data and Wi-Fi are completely disabled."
+                            else
+                                "• Transmits an out-of-band UNLOCK command over cellular SMS directly to target device.\n• Authenticated with per-device 32-byte shared secret via HMAC-SHA256 and incrementing counter.\n• Reconciles state to NORMAL and clears kiosk restrictions offline.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                            lineHeight = 15.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        OutlinedTextField(
+                            value = targetPhoneInput,
+                            onValueChange = {
+                                targetPhoneInput = it
+                                targetDevice?.let { dev ->
+                                    com.example.util.SmsCommandManager.setTargetDevicePhoneNumber(context, dev.id, it)
+                                }
+                            },
+                            label = { Text("Target Phone Number (+1234567890)") },
+                            placeholder = { Text("+1...") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("dialog_sms_phone_input"),
+                            shape = RoundedCornerShape(8.dp)
+                        )
+
+                        Surface(
+                            color = if (secretReady) EmeraldNeon.copy(alpha = 0.1f) else AlertOrange.copy(alpha = 0.1f),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = if (secretReady) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                                    contentDescription = null,
+                                    tint = if (secretReady) EmeraldNeon else AlertOrange,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (secretReady) "Per-device HMAC secret synced and ready" else "Shared secret not synced yet (will sync on QR pairing or Firestore doc)",
+                                    fontSize = 10.sp,
+                                    color = if (secretReady) EmeraldNeon else AlertOrange
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1982,7 +2508,8 @@ fun EnhancedSecurityActionDialog(
                     Text(
                         text = "I authorize remote command execution on this device.",
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
                     )
                 }
 
@@ -2001,7 +2528,8 @@ fun EnhancedSecurityActionDialog(
                             text = "I acknowledge that this cryptographic action is irreversible.",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = DangerRed
+                            color = DangerRed,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -2020,7 +2548,7 @@ fun EnhancedSecurityActionDialog(
                             subtitle = titleText,
                             description = "Scan fingerprint or face to authorize security operation",
                             onSuccess = {
-                                onConfirmAction("2026")
+                                onConfirmAction("", true)
                                 Toast.makeText(context, "Biometric authorization verified! Command dispatched.", Toast.LENGTH_SHORT).show()
                             },
                             onError = { errString ->
@@ -2042,7 +2570,7 @@ fun EnhancedSecurityActionDialog(
                 }
 
                 Button(
-                    onClick = { onConfirmAction(ownerPinInput) },
+                    onClick = { onConfirmAction(ownerPinInput.trim(), false) },
                     enabled = isFormValid,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accentColor,
@@ -2058,6 +2586,8 @@ fun EnhancedSecurityActionDialog(
                             SecurityActionType.LOST_MODE -> if (targetDevice?.isLostMode == true) "EXIT LOST MODE" else "DEPLOY LOST PAYLOAD"
                             SecurityActionType.TIMED_LOCK -> "START AUTO-LOCK TIMER"
                             SecurityActionType.EMERGENCY_LOCK_ALL -> "LOCK ALL FLEET DEVICES"
+                            SecurityActionType.SMS_LOCK -> "TRANSMIT SMS LOCK"
+                            SecurityActionType.SMS_UNLOCK -> "TRANSMIT SMS UNLOCK"
                         },
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp

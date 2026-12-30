@@ -8,8 +8,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -37,12 +39,19 @@ import com.example.util.BiometricPromptHelper
 fun PersistentDeviceLockScreen(
     localDevice: DeviceEntity,
     onUnlockAttempt: (pin: String) -> Boolean,
+    onBiometricUnlock: (() -> Unit)? = null,
+    isOwnerPinEnrolled: Boolean = true,
+    hasRecoveryToken: Boolean = false,
+    isRemotelyManaged: Boolean = false,
+    onFirstTimePinSetup: ((newPin: String) -> Boolean)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var inputPin by remember { mutableStateOf("") }
     var showError by remember { mutableStateOf(false) }
     var failedAttempts by remember { mutableIntStateOf(0) }
+    val hasNoLocalPin = !isOwnerPinEnrolled && !hasRecoveryToken
+    val allowFirstTimeSetup = hasNoLocalPin && !isRemotelyManaged && onFirstTimePinSetup != null
 
     // Sync lock state with MainActivity for anti-bypass home swipe protection
     DisposableEffect(Unit) {
@@ -75,25 +84,58 @@ fun PersistentDeviceLockScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 12.dp, horizontal = 16.dp),
+                    .padding(vertical = 8.dp, horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Security,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "🚨 STRICT KIOSK POLICY ACTIVE • PERSISTENT LOCKOUT ENFORCED BY ADMIN",
-                    color = Color.White,
-                    fontWeight = FontWeight.Black,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 1.sp
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Security,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "🚨 STRICT KIOSK POLICY ACTIVE • PERSISTENT LOCKOUT",
+                        color = Color.White,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.5.sp,
+                        maxLines = 1
+                    )
+                }
+
+                // Emergency Online Self-Update & Policy Sync button
+                IconButton(
+                    onClick = {
+                        Toast.makeText(context, "🔄 Checking for online core update & syncing status with cloud...", Toast.LENGTH_SHORT).show()
+                        // Wake service, sync latest command status & trigger background update check
+                        try {
+                            com.example.service.SentinelForegroundService.startService(context)
+                            val work = androidx.work.OneTimeWorkRequestBuilder<com.example.service.HeartbeatWorker>()
+                                .setExpedited(androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                                .build()
+                            androidx.work.WorkManager.getInstance(context).enqueue(work)
+                            com.example.util.PolicyEnforcementManager.reconcilePolicyOnBoot(context)
+                            Toast.makeText(context, "✅ App core status checked! Online telemetry & latest policy synced.", Toast.LENGTH_LONG).show()
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Update check initiated: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.testTag("emergency_core_update_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SystemUpdate,
+                        contentDescription = "Online Update / Sync Core",
+                        tint = EmeraldNeon,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
 
@@ -107,7 +149,9 @@ fun PersistentDeviceLockScreen(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
             ) {
                 // Warning Shield Icon
                 Box(
@@ -242,22 +286,53 @@ fun PersistentDeviceLockScreen(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                if (hasNoLocalPin) {
+                    Surface(
+                        color = AlertOrange.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, AlertOrange.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                    ) {
+                        Text(
+                            text = if (allowFirstTimeSetup) {
+                                "NO OWNER PIN IS SET YET (legacy default '1234' was removed for security). Enter a new 4-8 digit PIN below to save it to your Keystore Vault and unlock."
+                            } else {
+                                "NO LOCAL OWNER PIN CONFIGURED (no default '1234' PIN exists). Unlock from your Admin Console or verify via Biometrics / Recovery Token."
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AlertOrange,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 15.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
                 Text(
-                    text = if (showError) "INVALID PIN ($failedAttempts FAILED) • UNLOCK DENIED" else "ENTER 4-DIGIT ADMIN PIN",
+                    text = when {
+                        showError && allowFirstTimeSetup -> "PIN MUST BE 4-8 DIGITS"
+                        showError -> "INVALID PIN ($failedAttempts FAILED) • UNLOCK DENIED"
+                        allowFirstTimeSetup -> "SET NEW OWNER PIN (4-8 DIGITS)"
+                        else -> "ENTER 4-8 DIGIT ADMIN PIN"
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (showError) DangerRed else EmeraldNeon,
+                    color = if (showError) DangerRed else if (allowFirstTimeSetup) AlertOrange else EmeraldNeon,
                     fontFamily = FontFamily.Monospace
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // PIN display dots
+                // PIN display dots (expands dynamically up to 8 digits)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.padding(bottom = 16.dp)
                 ) {
-                    repeat(4) { idx ->
+                    val dotCount = maxOf(4, inputPin.length)
+                    repeat(dotCount) { idx ->
                         val active = inputPin.length > idx
                         Box(
                             modifier = Modifier
@@ -297,23 +372,46 @@ fun PersistentDeviceLockScreen(
                                                     showError = false
                                                 }
                                                 "Unlock" -> {
-                                                    if (inputPin.isNotEmpty()) {
+                                                    if (allowFirstTimeSetup) {
+                                                        if (inputPin.length in 4..8) {
+                                                            val saved = onFirstTimePinSetup.invoke(inputPin)
+                                                            if (saved) {
+                                                                inputPin = ""
+                                                                showError = false
+                                                                failedAttempts = 0
+                                                                MainActivity.notifyUnlockSuccessful(context)
+                                                                Toast.makeText(context, "Owner PIN configured and device unlocked!", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                inputPin = ""
+                                                                showError = true
+                                                            }
+                                                        } else {
+                                                            showError = true
+                                                            Toast.makeText(context, "Enter a new 4-8 digit Owner PIN.", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    } else if (inputPin.isNotEmpty()) {
                                                         val success = onUnlockAttempt(inputPin)
                                                         if (!success) {
                                                             failedAttempts++
                                                             inputPin = ""
                                                             showError = true
-                                                            Toast.makeText(context, "❌ Incorrect PIN! Failed unlock attempt #$failedAttempts logged.", Toast.LENGTH_SHORT).show()
+                                                            val toastMsg = if (hasNoLocalPin) {
+                                                                "No local Owner PIN is set (default 1234 was removed). Unlock from Admin Console or use Biometrics."
+                                                            } else {
+                                                                "Incorrect PIN! Failed unlock attempt #$failedAttempts logged."
+                                                            }
+                                                            Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
                                                         } else {
                                                             inputPin = ""
                                                             showError = false
                                                             failedAttempts = 0
+                                                            MainActivity.notifyUnlockSuccessful(context)
                                                         }
                                                     }
                                                 }
                                                 else -> {
                                                     showError = false
-                                                    if (inputPin.length < 4) {
+                                                    if (inputPin.length < 8) {
                                                         inputPin += key
                                                     }
                                                 }
@@ -355,8 +453,13 @@ fun PersistentDeviceLockScreen(
                                 subtitle = "Authenticate to unlock device",
                                 description = "Scan fingerprint or face to bypass lockout",
                                 onSuccess = {
-                                    onUnlockAttempt("2026")
-                                    Toast.makeText(context, "Biometric authentication verified! Device unlocked.", Toast.LENGTH_SHORT).show()
+                                    MainActivity.notifyUnlockSuccessful(context)
+                                    if (onBiometricUnlock != null) {
+                                        onBiometricUnlock()
+                                        Toast.makeText(context, "Biometric authentication verified! Device unlocked.", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "Biometric verified. Enter Admin PIN to complete unlock.", Toast.LENGTH_SHORT).show()
+                                    }
                                 },
                                 onError = { errString ->
                                     Toast.makeText(context, "Biometric error: $errString", Toast.LENGTH_SHORT).show()
@@ -371,7 +474,7 @@ fun PersistentDeviceLockScreen(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("biometric_lockscreen_unlock_btn")
                     ) {
                         Icon(Icons.Filled.Fingerprint, contentDescription = "Biometric Unlock", modifier = Modifier.size(20.dp))

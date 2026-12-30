@@ -23,6 +23,15 @@ import com.example.ui.theme.MyApplicationTheme
 
 class MainActivity : AppCompatActivity() {
     private var lastRelaunchTime = 0L
+    private var pendingLockTaskRunnable: Runnable? = null
+    private var lastConfiguredLockedState: Boolean? = null
+
+    fun cancelPendingLockTasks() {
+        pendingLockTaskRunnable?.let {
+            window.decorView.removeCallbacks(it)
+            pendingLockTaskRunnable = null
+        }
+    }
 
     private val kioskReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -50,9 +59,10 @@ class MainActivity : AppCompatActivity() {
     private val requestPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val locationGranted = permissions[android.Manifest.permission.ACCESS_FINE_LOCATION] == true
-        if (locationGranted) {
+        try {
             com.example.service.SentinelForegroundService.startService(this)
+        } catch (e: Throwable) {
+            Log.e("MainActivity", "Error starting SentinelForegroundService: ${e.message}")
         }
         permissions.entries.forEach {
             Log.d("MainActivity", "Permission ${it.key} granted: ${it.value}")
@@ -61,6 +71,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        currentInstance = this
         enableEdgeToEdge()
         configureLockScreenWindowFlags()
         
@@ -77,26 +88,7 @@ class MainActivity : AppCompatActivity() {
             requestPermissionLauncher.launch(permissionsToRequest.toTypedArray())
         }
 
-        if (!(getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager).isAdminActive(android.content.ComponentName(this, com.example.receiver.SentinelDeviceAdminReceiver::class.java))) {
-            val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, android.content.ComponentName(this@MainActivity, com.example.receiver.SentinelDeviceAdminReceiver::class.java))
-                putExtra(android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION, "SentinelX requires Device Admin access to enforce remote lock and wipe capabilities.")
-            }
-            try {
-                startActivity(intent)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(this)) {
-            val intent = Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName"))
-            try {
-                startActivity(intent)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        // Permissions and admin policies are requested interactively via EducationalPermissionsDialog or when user enables them in dashboard
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -136,10 +128,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelPendingLockTasks()
+        if (currentInstance == this) {
+            currentInstance = null
+        }
         try {
             unregisterReceiver(kioskReceiver)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w("MainActivity", "kioskReceiver already unregistered: ${e.message}")
         }
     }
 
@@ -161,7 +157,7 @@ class MainActivity : AppCompatActivity() {
             "KIOSK",
             "DEVICE IS MANAGED. PLEASE RETURN TO SENTINEL-X."
         ) { pin ->
-            val authorized = com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(this, pin) || pin == "1234" || pin == "2026"
+            val authorized = com.example.util.PolicyEnforcementManager.authorizeLocalUnlock(this, pin)
             if (authorized) {
                 getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
                     .edit()
@@ -194,30 +190,35 @@ class MainActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         
+        if (System.currentTimeMillis() < unlockGracePeriodUntil) {
+            cancelPendingLockTasks()
+            updateLockTask(false)
+            return
+        }
+
         if (hasFocus) {
             if (isKioskOrLockActive()) {
                 com.example.util.LockOverlayManager.hideOverlay()
-                val now = System.currentTimeMillis()
-                if (now - lastLockTaskRequestTime > 5000L) {
-                    window.decorView.postDelayed({
-                        if (hasWindowFocus() && isKioskOrLockActive()) {
+                val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
+                val isDeviceOwner = dpm?.isDeviceOwnerApp(packageName) == true
+                val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+                val allowManualPinning = prefs.getBoolean("enable_screen_pinning_kiosk", false)
+
+                // Schedule lock task pinning if Device Owner (silent auto-pinning)
+                // or if user explicitly enabled manual screen pinning kiosk mode.
+                if (isDeviceOwner || allowManualPinning) {
+                    cancelPendingLockTasks()
+                    val runnable = Runnable {
+                        if (hasWindowFocus() && isKioskOrLockActive() && System.currentTimeMillis() >= unlockGracePeriodUntil) {
                             updateLockTask(true)
                         }
-                    }, 500) // Reduced delay for faster pinning
-                } else {
-                    // If focus was gained quickly after a pinning request, it means the pinning dialog was dismissed.
-                    // Reset the timer so that if they try to bypass now, we catch it immediately.
-                    lastLockTaskRequestTime = 0L
+                    }
+                    pendingLockTaskRunnable = runnable
+                    window.decorView.postDelayed(runnable, 500)
                 }
             } else {
-                // Ensure we unpin if focus is gained and we are no longer locked
+                cancelPendingLockTasks()
                 updateLockTask(false)
-            }
-        } else if (!hasFocus && isKioskOrLockActive() && !isBiometricPromptActive) {
-            val now = System.currentTimeMillis()
-            if (now - lastLockTaskRequestTime > 5000L) {
-                showKioskOverlay()
-                relaunchLockScreen()
             }
         }
     }
@@ -228,7 +229,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun updateLockTask(active: Boolean) {
+        if (System.currentTimeMillis() < unlockGracePeriodUntil && active) {
+            Log.d("MainActivity", "Suppressing updateLockTask(true) during active unlock grace period.")
+            return
+        }
         val combinedActive = isKioskOrLockActive()
+        configureLockScreenWindowFlags()
         val now = System.currentTimeMillis()
         
         try {
@@ -243,26 +249,30 @@ class MainActivity : AppCompatActivity() {
             Log.d("MainActivity", "updateLockTask - active: $active, combinedActive: $combinedActive, isInLockTask: $isInLockTask, currentLockTaskState: $currentLockTaskState")
 
             if (combinedActive && !isInLockTask) {
-                // If not device owner, we show a dialog. Throttle this heavily to avoid loops.
                 val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
                 val isDeviceOwner = dpm?.isDeviceOwnerApp(packageName) == true
-                
-                // 5-second cooldown for non-device-owner pinning requests to be more persistent
-                if (!isDeviceOwner && now - lastLockTaskRequestTime < 5000L) {
+                val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+                val allowManualPinning = prefs.getBoolean("enable_screen_pinning_kiosk", false)
+
+                if (!isDeviceOwner && !allowManualPinning) {
+                    Log.i("MainActivity", "Screen pinning disabled in settings. Device is secured via Overlay and Window flags.")
+                    return
+                }
+
+                if (!isDeviceOwner && now - lastLockTaskRequestTime < 2500L) {
                     Log.d("MainActivity", "Throttling pinning request to avoid excessive dialogs.")
                     return
                 }
                 lastLockTaskRequestTime = now
 
                 try {
-                    if (dpm != null) {
+                    if (dpm != null && isDeviceOwner) {
                         val adminName = com.example.util.DeviceAdminHelper.getAdminComponentName(this)
-                        if (dpm.isDeviceOwnerApp(packageName)) {
-                            dpm.setLockTaskPackages(adminName, arrayOf(packageName))
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                dpm.setLockTaskFeatures(adminName, 0)
-                            }
+                        dpm.setLockTaskPackages(adminName, arrayOf(packageName))
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            dpm.setLockTaskFeatures(adminName, 0)
                         }
+                        Log.i("MainActivity", "Configured Device Owner LockTask packages for silent auto-pinning.")
                     }
                 } catch (e: Exception) {
                     Log.e("MainActivity", "Error configuring LockTask packages via DPM", e)
@@ -277,19 +287,14 @@ class MainActivity : AppCompatActivity() {
                         relaunchFromApplication(this)
                     }
                 } catch (e: IllegalArgumentException) {
-                    Log.e("MainActivity", "Failed to start lock task pinning (task not in foreground), retrying in 1s", e)
-                    window.decorView.postDelayed({
-                        if (isKioskOrLockActive() && isMainActivityInForeground) {
-                            updateLockTask(true)
-                        }
-                    }, 1000)
+                    Log.e("MainActivity", "Failed to start lock task pinning (task not in foreground)", e)
                 } catch (e: Exception) {
                     Log.e("MainActivity", "Failed to start lock task pinning", e)
                 }
             } else if (!combinedActive && isInLockTask) {
                 try {
                     stopLockTask()
-                    Log.i("MainActivity", "stopLockTask() invoked successfully before clearing allowlist.")
+                    Log.i("MainActivity", "stopLockTask() invoked successfully.")
                 } catch (e: Exception) {
                     Log.e("MainActivity", "Failed to stop lock task pinning", e)
                 }
@@ -314,30 +319,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun configureLockScreenWindowFlags() {
+        val locked = isKioskOrLockActive()
+        if (locked == lastConfiguredLockedState) return
+        lastConfiguredLockedState = locked
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setShowWhenLocked(locked)
+            setTurnScreenOn(locked)
         }
         @Suppress("DEPRECATION")
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-        )
+        val flags = WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        if (locked) {
+            window.addFlags(flags)
+        } else {
+            window.clearFlags(flags)
+        }
     }
 
     private fun relaunchLockScreen() {
         val now = System.currentTimeMillis()
-        if (now - lastRelaunchTime < 1000L) {
-            return // Reduced cooldown to be more responsive
+        if (now - lastRelaunchTime < 5_000L) {
+            return
         }
         lastRelaunchTime = now
         relaunchFromApplication(this)
     }
 
     companion object {
+        @Volatile
+        var currentInstance: MainActivity? = null
+
+        @Volatile
+        var unlockGracePeriodUntil: Long = 0L
+
         @Volatile
         var isMainActivityInForeground: Boolean = false
 
@@ -347,10 +362,25 @@ class MainActivity : AppCompatActivity() {
         @Volatile
         var isBiometricPromptActive: Boolean = false
 
+        @Volatile
         private var lastGlobalRelaunchTime = 0L
+
+        @Volatile
         private var lastLockTaskRequestTime = 0L
 
+        fun notifyUnlockSuccessful(context: Context) {
+            unlockGracePeriodUntil = System.currentTimeMillis() + 6000L
+            isLockActive = false
+            currentInstance?.cancelPendingLockTasks()
+            currentInstance?.updateLockTask(false)
+            com.example.util.LockOverlayManager.hideOverlay()
+            Log.i("MainActivity", "Unlock registered. Grace period active for 6000ms. Lock tasks and pinning canceled.")
+        }
+
         fun isKioskOrLockActive(context: Context): Boolean {
+            if (System.currentTimeMillis() < unlockGracePeriodUntil) {
+                return false
+            }
             val prefs = context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
             val isKioskActive = prefs.getBoolean("kiosk_mode_enabled", false) ||
                 prefs.getBoolean("central_lock_enforced", false)
@@ -366,16 +396,17 @@ class MainActivity : AppCompatActivity() {
 
         fun relaunchFromApplication(context: Context) {
             val now = System.currentTimeMillis()
-            if (now - lastGlobalRelaunchTime < 1000L) {
-                return // Throttle slightly less to be highly reactive, but prevent infinite loops
+            if (now - lastGlobalRelaunchTime < 5_000L) {
+                return
             }
             lastGlobalRelaunchTime = now
 
-            val intent = Intent(context, MainActivity::class.java).apply {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra("EXTRA_FORCE_LOCK_SCREEN", true)
             }
             val options = ActivityOptions.makeBasic()
@@ -384,77 +415,92 @@ class MainActivity : AppCompatActivity() {
                 options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
             }
             val pendingIntent = PendingIntent.getActivity(
-                context,
+                appContext,
                 1001,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                
             )
-            
-            // 1. Direct send attempt
+
+            // 1. Primary: PendingIntent with explicit BAL option
+            var sentSuccessfully = false
             try {
-                pendingIntent.send(context, 0, null, null, null, null, options.toBundle())
+                pendingIntent.send(appContext, 0, null, null, null, null, options.toBundle())
+                sentSuccessfully = true
             } catch (e: Exception) {
-                Log.e("MainActivity", "Direct pendingintent relaunch failed, trying alternative paths", e)
+                Log.w("MainActivity", "Direct PendingIntent relaunch failed, trying fallback", e)
             }
 
-            // 2. AlarmManager fallback (highly reliable for background starts)
-            try {
-                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
-                if (alarmManager != null) {
-                    var canScheduleExact = true
-                    try {
-                        canScheduleExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            alarmManager.canScheduleExactAlarms()
+            // 2. Fallback: direct startActivity if PendingIntent failed
+            if (!sentSuccessfully) {
+                try {
+                    appContext.startActivity(intent)
+                    sentSuccessfully = true
+                } catch (ex: Exception) {
+                    Log.w("MainActivity", "Direct startActivity failed, scheduling alarm fallback", ex)
+                }
+            }
+
+            // 3. Last-resort AlarmManager fallback only when direct launches failed
+            if (!sentSuccessfully) {
+                try {
+                    val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+                    if (alarmManager != null) {
+                        val canScheduleExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            try {
+                                alarmManager.canScheduleExactAlarms()
+                            } catch (e: SecurityException) {
+                                false
+                            }
                         } else {
                             true
                         }
-                    } catch (e: SecurityException) {
-                        canScheduleExact = false
+                        val triggerAt = System.currentTimeMillis() + 200L
+                        when {
+                            canScheduleExact && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                                alarmManager.setExactAndAllowWhileIdle(
+                                    android.app.AlarmManager.RTC_WAKEUP,
+                                    triggerAt,
+                                    pendingIntent
+                                )
+                            }
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                                alarmManager.setAndAllowWhileIdle(
+                                    android.app.AlarmManager.RTC_WAKEUP,
+                                    triggerAt,
+                                    pendingIntent
+                                )
+                            }
+                            else -> {
+                                alarmManager.set(
+                                    android.app.AlarmManager.RTC_WAKEUP,
+                                    triggerAt,
+                                    pendingIntent
+                                )
+                            }
+                        }
+                        Log.i("MainActivity", "Scheduled AlarmManager fallback relaunch (exact=$canScheduleExact).")
                     }
-                    
-                    if (canScheduleExact && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(
-                            android.app.AlarmManager.RTC_WAKEUP,
-                            System.currentTimeMillis() + 100L,
-                            pendingIntent
-                        )
-                    } else {
-                        alarmManager.setExact(
-                            android.app.AlarmManager.RTC_WAKEUP,
-                            System.currentTimeMillis() + 100L,
-                            pendingIntent
-                        )
-                    }
-                    Log.i("MainActivity", "Scheduled AlarmManager fallback relaunch in 100ms.")
+                } catch (e: Exception) {
+                    Log.e("MainActivity", "AlarmManager relaunch scheduling failed", e)
                 }
-            } catch (e: Exception) {
-                Log.e("MainActivity", "AlarmManager relaunch scheduling failed", e)
-            }
-
-            // 3. Direct startActivity attempt
-            try {
-                context.startActivity(intent)
-            } catch (ex: Exception) {
-                Log.e("MainActivity", "Direct startActivity failed", ex)
             }
         }
 
         fun wakeUpDeviceScreen(context: Context) {
             try {
-                val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
                 if (!powerManager.isInteractive) {
                     @Suppress("DEPRECATION")
                     val wakeLock = powerManager.newWakeLock(
                         PowerManager.FULL_WAKE_LOCK or
-                                PowerManager.ACQUIRE_CAUSES_WAKEUP or
-                                PowerManager.ON_AFTER_RELEASE,
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                            PowerManager.ON_AFTER_RELEASE,
                         "SentinelX:LockWakeLock"
                     )
                     wakeLock.acquire(3000L)
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.e("MainActivity", "Failed to wake device screen", e)
             }
         }
     }

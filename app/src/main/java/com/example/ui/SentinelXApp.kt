@@ -5,8 +5,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import android.util.Log
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -24,6 +27,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.activity.compose.BackHandler
@@ -48,10 +52,15 @@ import kotlinx.coroutines.launch
 @Composable
 fun SentinelXApp(
     viewModel: SentinelViewModel = viewModel(
-        factory = SentinelViewModelFactory(
-            LocalContext.current,
-            SentinelRepository(SentinelDatabase.getDatabase(LocalContext.current).sentinelDao())
-        )
+        factory = run {
+            val appContext = LocalContext.current.applicationContext
+            val repository = remember(appContext) {
+                SentinelRepository(SentinelDatabase.getDatabase(appContext).sentinelDao(), appContext)
+            }
+            remember(appContext, repository) {
+                SentinelViewModelFactory(appContext, repository)
+            }
+        }
     )
 ) {
     val devices by viewModel.devices.collectAsStateWithLifecycle()
@@ -60,8 +69,11 @@ fun SentinelXApp(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val isAppUnlocked by viewModel.isAppUnlocked.collectAsStateWithLifecycle()
     val isKioskEnabled by viewModel.isKioskModeEnabled.collectAsStateWithLifecycle()
+    val isOwnerPinEnrolled by viewModel.isOwnerPinEnrolled.collectAsStateWithLifecycle()
 
-    val localDevice = devices.find { it.id == viewModel.localDeviceId }
+    val localDevice = remember(devices, viewModel.localDeviceId) {
+        devices.find { it.id == viewModel.localDeviceId }
+    }
     val context = LocalContext.current
 
     // Launch Foreground Service for persistent remote connection & anti-theft monitoring
@@ -69,7 +81,7 @@ fun SentinelXApp(
         try {
             com.example.service.SentinelForegroundService.startService(context)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("SentinelXApp", "Failed starting SentinelForegroundService", e)
         }
     }
 
@@ -85,22 +97,45 @@ fun SentinelXApp(
         isMatrixTheme = themeMode == SentinelViewModel.AppThemeMode.MATRIX,
         darkTheme = themeMode == SentinelViewModel.AppThemeMode.DARK
     ) {
-        val isDeviceLockedByPolicy = localDevice != null && (localDevice.isLocked || localDevice.isLostMode)
+        val lockedLocalDevice = localDevice?.takeIf { it.isLocked || it.isLostMode }
+        val isDeviceLockedByPolicy = lockedLocalDevice != null
+        val isOwnerGateActive = !isDeviceLockedByPolicy && !isAppUnlocked
+        val isAnyLockOrGateActive = isDeviceLockedByPolicy || isOwnerGateActive
 
         // Force-sync lock state with MainActivity for anti-bypass gesture and home protection
-        LaunchedEffect(isDeviceLockedByPolicy) {
-            com.example.MainActivity.isLockActive = isDeviceLockedByPolicy
-            (context as? com.example.MainActivity)?.updateLockTask(isDeviceLockedByPolicy)
+        LaunchedEffect(isAnyLockOrGateActive) {
+            com.example.MainActivity.isLockActive = isAnyLockOrGateActive
+            (context as? com.example.MainActivity)?.updateLockTask(isAnyLockOrGateActive)
         }
 
-        if (isDeviceLockedByPolicy) {
+        if (lockedLocalDevice != null) {
+            val hasRecoveryToken = remember(isOwnerPinEnrolled, lockedLocalDevice.id) {
+                com.example.util.PolicyEnforcementManager.hasOfflineRecoveryToken(context)
+            }
+            val isRemotelyManaged = remember(lockedLocalDevice.id) {
+                viewModel.isRemotelyManagedDevice()
+            }
             PersistentDeviceLockScreen(
-                localDevice = localDevice!!,
+                localDevice = lockedLocalDevice,
                 onUnlockAttempt = { pin ->
-                    viewModel.unlockDeviceWithPin(localDevice.id, pin)
+                    viewModel.unlockDeviceWithPin(lockedLocalDevice.id, pin)
+                },
+                onBiometricUnlock = {
+                    viewModel.unlockDeviceViaBiometrics(lockedLocalDevice.id)
+                },
+                isOwnerPinEnrolled = isOwnerPinEnrolled,
+                hasRecoveryToken = hasRecoveryToken,
+                isRemotelyManaged = isRemotelyManaged,
+                onFirstTimePinSetup = { newPin ->
+                    viewModel.setupFirstTimeOwnerPinAndUnlock(lockedLocalDevice.id, newPin)
                 }
             )
         } else if (!isAppUnlocked) {
+            // Block system back button from escaping the owner gate
+            androidx.activity.compose.BackHandler(enabled = true) {
+                Toast.makeText(context, "Owner authentication required. Enter your PIN.", Toast.LENGTH_SHORT).show()
+            }
+
             // APP STARTUP LOGIN / OWNER ACCESS GATE SCREEN
             Box(
                 modifier = Modifier
@@ -126,7 +161,9 @@ fun SentinelXApp(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
                     ) {
                         Box(
                             modifier = Modifier
@@ -152,16 +189,28 @@ fun SentinelXApp(
                             letterSpacing = 2.sp
                         )
 
+                        val needsFirstTimePinSetup = remember(isOwnerPinEnrolled, isAppUnlocked) {
+                            !isOwnerPinEnrolled && !com.example.util.PolicyEnforcementManager.hasOfflineRecoveryToken(context)
+                        }
+
                         Text(
-                            text = "Owner Passcode Required (Default: 1234 or 2026)",
+                            text = if (needsFirstTimePinSetup) {
+                                "No Owner PIN is set yet (legacy default PINs were removed). Enter a new 4-8 digit PIN below to set it and unlock."
+                            } else {
+                                "Owner Passcode Required • Enter your 4-8 digit Security PIN"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                            color = if (needsFirstTimePinSetup) AlertOrange else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(top = 4.dp, bottom = 20.dp)
                         )
 
                         Text(
-                            text = if (inputErrorState) "INVALID OWNER PIN • TRY 1234" else "ENTER OWNER PIN CODE",
+                            text = when {
+                                inputErrorState -> if (needsFirstTimePinSetup) "PIN MUST BE 4-8 DIGITS" else "INVALID PIN • ACCESS DENIED"
+                                needsFirstTimePinSetup -> "SET NEW OWNER PIN (4-8 DIGITS)"
+                                else -> "ENTER OWNER PIN CODE"
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (inputErrorState) DangerRed else EmeraldNeon,
@@ -170,12 +219,13 @@ fun SentinelXApp(
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        // PIN Display dots
+                        // PIN Display dots (expands dynamically up to 8 digits)
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(bottom = 20.dp)
                         ) {
-                            repeat(4) { idx ->
+                            val dotCount = maxOf(4, keyboardInputPin.length)
+                            repeat(dotCount) { idx ->
                                 val active = keyboardInputPin.length > idx
                                 Box(
                                     modifier = Modifier
@@ -224,16 +274,27 @@ fun SentinelXApp(
                                                     when (key) {
                                                         "Clear" -> keyboardInputPin = ""
                                                         "Enter" -> {
-                                                            val success = viewModel.authenticateOwner(keyboardInputPin)
-                                                            if (!success) {
-                                                                keyboardInputPin = ""
-                                                                inputErrorState = true
+                                                            if (needsFirstTimePinSetup) {
+                                                                if (keyboardInputPin.length >= 4) {
+                                                                    viewModel.setOwnerPasscode(keyboardInputPin)
+                                                                    viewModel.setAppUnlocked(true)
+                                                                    keyboardInputPin = ""
+                                                                    Toast.makeText(context, "Owner PIN configured and unlocked!", Toast.LENGTH_SHORT).show()
+                                                                } else {
+                                                                    inputErrorState = true
+                                                                }
                                                             } else {
-                                                                keyboardInputPin = ""
+                                                                val success = viewModel.authenticateOwner(keyboardInputPin)
+                                                                if (!success) {
+                                                                    keyboardInputPin = ""
+                                                                    inputErrorState = true
+                                                                } else {
+                                                                    keyboardInputPin = ""
+                                                                }
                                                             }
                                                         }
                                                         else -> {
-                                                            if (keyboardInputPin.length < 4) {
+                                                            if (keyboardInputPin.length < 8) {
                                                                 keyboardInputPin += key
                                                             }
                                                         }
@@ -266,11 +327,11 @@ fun SentinelXApp(
                                     subtitle = "Owner Access Authorization",
                                     description = "Scan fingerprint or face to authenticate owner identity",
                                     onSuccess = {
-                                        viewModel.authenticateOwner("1234")
+                                        viewModel.authenticateOwnerViaBiometrics()
                                         Toast.makeText(context, "Biometric authentication successful! Owner granted access.", Toast.LENGTH_SHORT).show()
                                     },
                                     onError = { errString ->
-                                        Toast.makeText(context, "Biometric error: $errString (Fallback PIN supported)", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Biometric error: $errString (Enter PIN below)", Toast.LENGTH_SHORT).show()
                                     }
                                 )
                             },
@@ -390,6 +451,17 @@ fun SentinelXApp(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).testTag("drawer_hacking_item")
                 )
 
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Filled.QrCodeScanner, contentDescription = "Provision New Device") },
+                    label = { Text("Provision New Device") },
+                    selected = currentScreen == 8,
+                    onClick = {
+                        currentScreen = 8
+                        scope.launch { drawerState.close() }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).testTag("drawer_provision_item")
+                )
+
                 // Global Matrix Theme Selector
                 Column(
                     modifier = Modifier
@@ -411,20 +483,20 @@ fun SentinelXApp(
                         FilterChip(
                             selected = themeMode == SentinelViewModel.AppThemeMode.MATRIX,
                             onClick = { viewModel.setThemeMode(SentinelViewModel.AppThemeMode.MATRIX) },
-                            label = { Text("Matrix", fontSize = 10.sp, fontFamily = FontFamily.Monospace) },
+                            label = { Text("Matrix", fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             leadingIcon = { Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(12.dp)) },
                             modifier = Modifier.weight(1f).testTag("matrix_theme_chip")
                         )
                         FilterChip(
                             selected = themeMode == SentinelViewModel.AppThemeMode.DARK,
                             onClick = { viewModel.setThemeMode(SentinelViewModel.AppThemeMode.DARK) },
-                            label = { Text("Dark", fontSize = 10.sp) },
+                            label = { Text("Dark", fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             modifier = Modifier.weight(1f).testTag("dark_theme_chip")
                         )
                         FilterChip(
                             selected = themeMode == SentinelViewModel.AppThemeMode.LIGHT,
                             onClick = { viewModel.setThemeMode(SentinelViewModel.AppThemeMode.LIGHT) },
-                            label = { Text("Light", fontSize = 10.sp) },
+                            label = { Text("Light", fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             modifier = Modifier.weight(1f).testTag("light_theme_chip")
                         )
                     }
@@ -507,6 +579,12 @@ fun SentinelXApp(
                                 onClick = {
                                     if (isKioskEnabled) {
                                         viewModel.triggerRemoteCommand(viewModel.localDeviceId, "LOCK_DEVICE")
+                                    } else if (!isOwnerPinEnrolled && !com.example.util.PolicyEnforcementManager.hasOfflineRecoveryToken(context)) {
+                                        Toast.makeText(
+                                            context,
+                                            "Set an Owner PIN first in Admin -> Global Security PIN Settings.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
                                     } else {
                                         viewModel.lockApp()
                                     }
@@ -579,6 +657,7 @@ fun SentinelXApp(
                         5 -> AdminDashboardScreen(viewModel = viewModel, devices = devices)
                         6 -> DevPortalScreen()
                         7 -> HackingConsoleScreen(viewModel = viewModel, devices = devices)
+                        8 -> com.example.ui.screens.ProvisionDeviceScreen(viewModel = viewModel)
                     }
                 }
             }
@@ -590,6 +669,11 @@ fun SentinelXApp(
             // NON-BYPASSABLE BACK HANDLER FOR KIOSK LOCK PROTECTION
             BackHandler(enabled = localDevice?.isLocked == true || localDevice?.isLostMode == true) {
                 // Intercept back button and gestures while locked
+            }
+
+            // BACK HANDLER FOR SUB-SCREENS: Return to Dashboard (Status) Screen
+            BackHandler(enabled = currentScreen != 0 && localDevice?.isLocked != true && localDevice?.isLostMode != true) {
+                currentScreen = 0
             }
 
             // 1. LOST DEVICE MODE FULLSCREEN LOCKOUT
@@ -699,8 +783,7 @@ fun SentinelXApp(
                                         onSuccess = {
                                             keyboardInputPin = ""
                                             inputErrorState = false
-                                            viewModel.triggerRemoteCommand(viewModel.localDeviceId, "STOP_LOST_MODE")
-                                            viewModel.triggerRemoteCommand(viewModel.localDeviceId, "UNLOCK_DEVICE")
+                                            viewModel.unlockDeviceViaBiometrics(viewModel.localDeviceId)
                                             Toast.makeText(context, "Biometric authentication verified! Lost Mode deactivated.", Toast.LENGTH_SHORT).show()
                                         },
                                         onError = { errString ->
@@ -719,23 +802,6 @@ fun SentinelXApp(
                                 Icon(Icons.Filled.Fingerprint, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Biometric Scan Exit", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-
-                            Button(
-                                onClick = {
-                                    keyboardInputPin = ""
-                                    inputErrorState = false
-                                    val devId = localDevice?.id ?: viewModel.localDeviceId
-                                    viewModel.triggerRemoteCommand(devId, "STOP_LOST_MODE")
-                                    viewModel.triggerRemoteCommand(devId, "UNLOCK_DEVICE")
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E2638)),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("lost_bypass_btn")
-                            ) {
-                                Text("Owner PIN (2026)", fontSize = 11.sp)
                             }
                         }
                     }
@@ -767,7 +833,9 @@ fun SentinelXApp(
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Lock,
@@ -787,33 +855,12 @@ fun SentinelXApp(
                                 letterSpacing = 1.sp
                             )
                             Text(
-                                text = "Supports Online Socket Toggle Unlocking & 4-Digit Code '2026'",
+                                text = "Enter your configured Owner PIN or send a remote unlock command from your Admin Console",
                                 fontSize = 11.sp,
                                 color = Color.LightGray,
                                 textAlign = TextAlign.Center,
                                 fontFamily = FontFamily.Monospace
                             )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            // ONLINE TOGGLE UNLOCKING BUTTON
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.toggleDeviceLockOnline(viewModel.localDeviceId, false)
-                                },
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = Color(0xFF065F46).copy(alpha = 0.8f),
-                                    contentColor = Color(0xFF34D399)
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth(0.85f)
-                                    .testTag("online_toggle_unlock_btn")
-                            ) {
-                                Icon(Icons.Filled.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("ONLINE TOGGLE UNLOCK (SOCKET)", fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            }
 
                             Spacer(modifier = Modifier.height(16.dp))
 
@@ -823,7 +870,7 @@ fun SentinelXApp(
 
                             // CODE UNLOCKING KEYPAD SECTION
                             Text(
-                                text = if (inputErrorState) "INVALID PIN (TRY 2026)" else "OR ENTER PASSCODE KEY (2026)",
+                                text = if (inputErrorState) "INVALID PIN • ACCESS DENIED" else "ENTER OWNER PASSCODE",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (inputErrorState) DangerRed else Color(0xFF00FF66),
@@ -832,12 +879,13 @@ fun SentinelXApp(
 
                             Spacer(modifier = Modifier.height(8.dp))
 
-                            // PIN Display dots
+                            // PIN Display dots (expands dynamically up to 8 digits)
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.padding(bottom = 16.dp)
                             ) {
-                                repeat(4) { idx ->
+                                val dotCount = maxOf(4, keyboardInputPin.length)
+                                repeat(dotCount) { idx ->
                                     val active = keyboardInputPin.length > idx
                                     Box(
                                         modifier = Modifier
@@ -874,16 +922,12 @@ fun SentinelXApp(
                                                         when (key) {
                                                             "Clear" -> keyboardInputPin = ""
                                                             "Unlock" -> {
-                                                                if (keyboardInputPin == "2026") {
-                                                                    keyboardInputPin = ""
-                                                                    viewModel.triggerRemoteCommand(viewModel.localDeviceId, "UNLOCK_DEVICE")
-                                                                } else {
-                                                                    keyboardInputPin = ""
-                                                                    inputErrorState = true
-                                                                }
+                                                                val unlocked = viewModel.unlockDeviceWithPin(viewModel.localDeviceId, keyboardInputPin)
+                                                                keyboardInputPin = ""
+                                                                inputErrorState = !unlocked
                                                             }
                                                             else -> {
-                                                                if (keyboardInputPin.length < 4) {
+                                                                if (keyboardInputPin.length < 8) {
                                                                     keyboardInputPin += key
                                                                 }
                                                             }

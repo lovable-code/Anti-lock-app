@@ -13,19 +13,31 @@ import android.widget.TextView
 import android.widget.Toast
 import android.provider.Settings
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.example.MainActivity
-import com.example.service.KioskService
-import com.example.util.PolicyEnforcementManager
-import com.example.util.SecurityPolicyState
 
 object LockOverlayManager {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var windowManager: WindowManager? = null
+    @Volatile
     private var overlayView: View? = null
+    @Volatile
     private var activeType: String? = null // "LOCK" or "KIOSK"
 
     fun showOverlay(context: Context, type: String, message: String, onUnlock: (String) -> Boolean) {
-        if (!Settings.canDrawOverlays(context)) {
+        val appContext = context.applicationContext ?: context
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { showOverlayInternal(appContext, type, message, onUnlock) }
+        } else {
+            showOverlayInternal(appContext, type, message, onUnlock)
+        }
+    }
+
+    private fun showOverlayInternal(appContext: Context, type: String, message: String, onUnlock: (String) -> Boolean) {
+        if (!Settings.canDrawOverlays(appContext)) {
             Log.w("LockOverlayManager", "SYSTEM_ALERT_WINDOW permission not granted")
             return
         }
@@ -34,12 +46,16 @@ object LockOverlayManager {
             if (activeType == type) {
                 return // Already showing this overlay type
             } else {
-                hideOverlay() // Re-create if type changed
+                hideOverlayInternal() // Re-create if type changed
             }
         }
 
         try {
-            windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+                Log.w("LockOverlayManager", "WindowManager service unavailable")
+                return
+            }
+            windowManager = wm
             activeType = type
 
             val windowParams = WindowManager.LayoutParams().apply {
@@ -63,7 +79,7 @@ object LockOverlayManager {
                 gravity = Gravity.CENTER
             }
 
-            val root = android.widget.LinearLayout(context).apply {
+            val root = android.widget.LinearLayout(appContext).apply {
                 orientation = android.widget.LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setBackgroundColor(Color.parseColor("#0C0202")) // Solid dark background
@@ -71,7 +87,7 @@ object LockOverlayManager {
             }
 
             // Warning Title
-            val titleView = TextView(context).apply {
+            val titleView = TextView(appContext).apply {
                 text = if (type == "LOCK") "🚨 SENTINEL-X HARDWARE LOCK" else "🛡️ SECURE KIOSK ENFORCED"
                 setTextColor(if (type == "LOCK") Color.parseColor("#FF3B30") else Color.parseColor("#00E676"))
                 textSize = 22f
@@ -81,9 +97,16 @@ object LockOverlayManager {
             }
             root.addView(titleView)
 
+            val hasPinOrRecovery = PolicyEnforcementManager.hasOwnerPasscodeEnrolled(appContext) ||
+                PolicyEnforcementManager.hasOfflineRecoveryToken(appContext)
+
             // Message Body
-            val descView = TextView(context).apply {
-                text = message
+            val descView = TextView(appContext).apply {
+                text = if (hasPinOrRecovery) {
+                    message
+                } else {
+                    "$message\n\nNo Owner PIN is configured yet (default '1234' was removed). Tap 'RELAUNCH SENTINEL-X INSTANTLY' to set your Owner PIN."
+                }
                 setTextColor(Color.WHITE)
                 textSize = 14f
                 gravity = Gravity.CENTER
@@ -92,8 +115,8 @@ object LockOverlayManager {
             root.addView(descView)
 
             // Passcode EditText
-            val pinInput = EditText(context).apply {
-                hint = "Enter 4-Digit Admin PIN"
+            val pinInput = EditText(appContext).apply {
+                hint = if (hasPinOrRecovery) "Enter Admin PIN (4-8 Digits) or Token" else "No PIN set yet — tap Relaunch below"
                 setHintTextColor(Color.GRAY)
                 setTextColor(Color.WHITE)
                 textSize = 18f
@@ -103,7 +126,7 @@ object LockOverlayManager {
                 setBackgroundColor(Color.parseColor("#1E1E1E"))
                 setPadding(20, 20, 20, 20)
                 this.layoutParams = android.widget.LinearLayout.LayoutParams(
-                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
                     android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
                     bottomMargin = 30
@@ -114,51 +137,58 @@ object LockOverlayManager {
             root.addView(pinInput)
 
             // Submit Button
-            val unlockBtn = Button(context).apply {
+            val unlockBtn = Button(appContext).apply {
                 text = "VERIFY & UNLOCK TERMINAL"
                 setBackgroundColor(Color.parseColor("#00E676")) // Emerald Neon
                 setTextColor(Color.BLACK)
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
                 setOnClickListener {
                     val pin = pinInput.text.toString().trim()
-                    val isAuthorized = onUnlock(pin) ||
-                            PolicyEnforcementManager.authorizeLocalUnlock(context, pin) ||
-                            pin == "1234" ||
-                            pin == "2026"
+                    if (pin.isEmpty()) {
+                        Toast.makeText(appContext, "Enter Admin PIN or recovery token", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    // Invoke caller validator once to prevent double audit logging / redundant hashing
+                    val isAuthorized = onUnlock(pin)
 
                     if (isAuthorized) {
                         PolicyEnforcementManager.setPolicyState(
-                            context,
+                            appContext,
                             SecurityPolicyState.NORMAL,
-                            "User unlocked overlay via PIN ($pin)"
+                            "User unlocked overlay via authenticated PIN"
                         )
-                        context.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+                        appContext.getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
                             .edit()
                             .putBoolean("kiosk_mode_enabled", false)
                             .putBoolean("central_lock_enforced", false)
                             .apply()
 
-                        hideOverlay()
-                        Toast.makeText(context, "🔓 TERMINAL UNLOCKED", Toast.LENGTH_SHORT).show()
+                        hideOverlayInternal()
+                        Toast.makeText(appContext, "🔓 TERMINAL UNLOCKED", Toast.LENGTH_SHORT).show()
 
-                        com.example.service.KioskService.stopService(context)
-                        MainActivity.relaunchFromApplication(context)
+                        com.example.service.KioskService.stopService(appContext)
+                        MainActivity.relaunchFromApplication(appContext)
                     } else {
                         pinInput.setText("")
-                        Toast.makeText(context, "❌ INCORRECT ADMIN PIN (TRY 1234 OR 2026)", Toast.LENGTH_SHORT).show()
+                        val errMsg = if (!hasPinOrRecovery) {
+                            "No Owner PIN set yet (default 1234 was removed). Tap Relaunch to configure PIN."
+                        } else {
+                            "❌ INCORRECT SECURITY PIN"
+                        }
+                        Toast.makeText(appContext, errMsg, Toast.LENGTH_LONG).show()
                     }
                 }
             }
             root.addView(unlockBtn)
 
             // Relaunch Button for fallback
-            val relaunchBtn = Button(context).apply {
+            val relaunchBtn = Button(appContext).apply {
                 text = "RELAUNCH SENTINEL-X INSTANTLY"
                 setBackgroundColor(Color.parseColor("#1E1E1E"))
                 setTextColor(Color.WHITE)
                 setOnClickListener {
-                    hideOverlay()
-                    MainActivity.relaunchFromApplication(context)
+                    hideOverlayInternal()
+                    MainActivity.relaunchFromApplication(appContext)
                 }
                 this.layoutParams = android.widget.LinearLayout.LayoutParams(
                     android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -169,24 +199,38 @@ object LockOverlayManager {
             }
             root.addView(relaunchBtn)
 
-            windowManager?.addView(root, windowParams)
+            wm.addView(root, windowParams)
             overlayView = root
             Log.i("LockOverlayManager", "Secure System Overlay Window ($type) rendered successfully.")
         } catch (e: Exception) {
+            overlayView = null
+            activeType = null
             Log.e("LockOverlayManager", "Error displaying system overlay", e)
         }
     }
 
     fun hideOverlay() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hideOverlayInternal() }
+        } else {
+            hideOverlayInternal()
+        }
+    }
+
+    private fun hideOverlayInternal() {
+        val view = overlayView ?: return
+        val wm = windowManager
         try {
-            if (windowManager != null && overlayView != null) {
-                windowManager?.removeView(overlayView)
-                overlayView = null
-                activeType = null
+            if (wm != null) {
+                wm.removeView(view)
                 Log.i("LockOverlayManager", "Secure System Overlay Window removed.")
             }
         } catch (e: Exception) {
             Log.e("LockOverlayManager", "Error removing system overlay", e)
+        } finally {
+            overlayView = null
+            activeType = null
+            windowManager = null
         }
     }
 

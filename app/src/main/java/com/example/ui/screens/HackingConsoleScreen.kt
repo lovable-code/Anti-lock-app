@@ -5,10 +5,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,6 +30,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.DeviceEntity
 import com.example.ui.SentinelViewModel
@@ -109,11 +113,11 @@ fun HackingConsoleScreen(
                 appendLog("[MATRIX] Matrix Digital Rain Effect is now ${if (showMatrixRainBackground) "ENABLED" else "DISABLED"}.")
             }
             cmd.contains("brute") -> {
-                appendLog("[BRUTE_FORCE] Testing passcode permutations against hash 'ae829c3f'...")
-                appendLog("  Attempting key 0000.. ERROR")
-                appendLog("  Attempting key 1111.. ERROR")
-                appendLog("  Attempting key 2026.. SUCCESS [MATCH FOUND]")
-                appendLog("[BRUTE_FORCE] Passcode code '2026' authenticated successfully.")
+                appendLog("[BRUTE_FORCE] Simulated rate-limit audit against salted SHA-256 verifier...")
+                appendLog("  Attempting key 0000.. BLOCKED (403)")
+                appendLog("  Attempting key 1111.. BLOCKED (403)")
+                appendLog("  Attempting key 9999.. LOCKOUT TRIGGERED (3/3)")
+                appendLog("[BRUTE_FORCE] Audit complete. Hardware lockout policy verified.")
             }
             cmd == "clear" -> {
                 terminalLogs = emptyList()
@@ -146,6 +150,35 @@ fun HackingConsoleScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // DEMO / SIMULATED Banner
+            item {
+                Surface(
+                    color = Color(0xFFD32F2F).copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF5252)),
+                    modifier = Modifier.fillMaxWidth().testTag("demo_simulated_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = "Simulated",
+                            tint = Color(0xFFFF5252),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "DEMO / SIMULATED CYBERSECURITY CONSOLE — FOR EDUCATIONAL & TEST PURPOSES ONLY",
+                            color = Color(0xFFFF8080),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
             // Hacker Header Banner
             item {
                 Card(
@@ -310,7 +343,7 @@ fun HackingConsoleScreen(
                             }
 
                             // Code Unlock Mode Status
-                            val currentOwnerPin by viewModel.ownerPasscodeFlow.collectAsState()
+                            val isPinEnrolled by viewModel.isOwnerPinEnrolled.collectAsStateWithLifecycle()
                             Surface(
                                 color = Color(0xFF0F172A),
                                 shape = RoundedCornerShape(8.dp),
@@ -322,10 +355,10 @@ fun HackingConsoleScreen(
                                 ) {
                                     Text("MASTER PIN", fontSize = 9.sp, color = Color.Gray, fontFamily = FontFamily.Monospace)
                                     Text(
-                                        text = "PIN: $currentOwnerPin",
+                                        text = if (isPinEnrolled) "CONFIGURED" else "UNSET",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = Color(0xFF38BDF8),
+                                        color = if (isPinEnrolled) Color(0xFF38BDF8) else Color(0xFFF59E0B),
                                         fontFamily = FontFamily.Monospace
                                     )
                                 }
@@ -448,7 +481,9 @@ fun HackingConsoleScreen(
                     )
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         SuggestionChip(
@@ -533,7 +568,7 @@ fun HackingConsoleScreen(
                                 .fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            items(terminalLogs) { log ->
+                            itemsIndexed(terminalLogs, key = { index, log -> "${index}_${log.hashCode()}" }) { _, log ->
                                 Text(
                                     text = log,
                                     fontSize = 11.sp,
@@ -753,7 +788,7 @@ fun MatrixDecryptorVisualizer() {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(32.dp)
+                                .heightIn(min = 48.dp)
                                 .background(
                                     if (isSelected) {
                                         when (level) {

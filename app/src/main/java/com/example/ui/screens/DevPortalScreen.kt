@@ -170,7 +170,7 @@ fun ApiDocumentationView() {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "NestJS Controllers & Gateway payload formats.",
+                text = "Reference Blueprint — active backend uses Firebase Cloud Functions v2 (backend/functions).",
                 fontSize = 11.sp,
                 color = Color.Gray
             )
@@ -225,7 +225,7 @@ fun DockerDeploymentView() {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Deployment compose stack mapping Node.js NestJS, PostgreSQL Cluster, and Redis caching blocks.",
+                text = "Reference Docker Compose Blueprint (not deployed by this app; see FIREBASE_DEPLOYMENT.md).",
                 fontSize = 11.sp,
                 color = Color.Gray
             )

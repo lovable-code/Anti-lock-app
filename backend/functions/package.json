@@ -1,16 +1,25 @@
 {
-  "name": "functions",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "name": "sentinelx-functions",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "SentinelX v2 Firebase Cloud Functions backend (enrollment, custom-token device auth, ECDSA P-256 command signing, FCM HTTP v1 wake-up, immutable audit logs).",
+  "engines": {
+    "node": "22"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "main": "lib/index.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/protocol_and_auth.test.mjs",
+    "serve": "npm run build && firebase emulators:start --only functions,firestore,auth",
+    "deploy": "firebase deploy --only functions,firestore:rules,firestore:indexes"
+  },
   "dependencies": {
-    "firebase-admin": "^14.2.0",
-    "firebase-functions": "^7.3.2"
-  }
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "private": true
 }
